@@ -1,0 +1,30 @@
+# Python-generated files
+__pycache__/
+*.py[oc]
+build/
+dist/
+wheels/
+*.egg-info
+
+# Virtual environments
+.venv
+
+# Local config (contains api keys)
+config/models.yaml
+.env
+
+# Tooling caches
+.ruff_cache/
+
+# Runtime output (logs/)
+logs/
+
+# IDE (local paths / datasource config)
+.idea/
+.proxyai/
+
+# Tooling caches
+.pytest_cache/
+
+# macOS
+.DS_Store

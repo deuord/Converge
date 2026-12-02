@@ -1,0 +1,36 @@
+[project]
+name = "converge"
+version = "0.1.0"
+requires-python = ">=3.12"
+dependencies = [
+    "alembic>=1.20.1",
+    "fastapi>=0.165.0",
+    "openai>=3.60.0",
+    "psycopg[binary]>=3.3.9",
+    "pydantic-settings>=2.16.3",
+    "python-dotenv>=1.2.4",
+    "pyyaml>=6.0.4",
+    "sqlalchemy>=2.1.9",
+    "structlog>=26.1.0",
+]
+
+[dependency-groups]
+dev = [
+    "httpx>=0.27",
+    "pre-commit>=4.7.0",
+    "pytest>=8.0",
+    "ruff>=0.17.3",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+
+[tool.ruff]
+# alembic 生成物是"施工记录",不该被格式化/改写(改了会和已应用的迁移对不上)
+extend-exclude = ["migrations"]
+
+[tool.ruff.lint]
+# UP040:用户刻意用 `Event: TypeAlias = ...` 而非 PEP 695 的 `type Event = ...`,
+# 因为 PyCharm 对后者的类型别名识别不稳(之前踩过"泛型类型的形参必须为类型"红线),保留显式写法
+ignore = ["UP040"]
