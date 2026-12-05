@@ -2,7 +2,7 @@
 
 > 记录复刻 ConvergeAll/Converge 过程中，**项目方案层面做过的技术选型与设计调整**——每条都是"之前怎么定 → 现在改成什么 → 为什么改"。
 >
-> 这里**不记**通用语法调试（如 `uv add select`、括号多套一层、Pydantic 位置参数等换个项目照样能踩的坑）——那些对这个项目本身没有价值。
+> 这里**不记**通用语法调试（如 `uv add select`、括号多套一层、Pydantic 位置参数等换个项目照样能踩的坑），也不记单纯的文件改名、目录调整等不影响方案的细节。
 >
 > 每条按「**原方案 / 现方案 / 为什么改 / 影响范围**」四段记录。遇到新的方案调整，往下编号追加。
 
@@ -26,7 +26,7 @@
 
 **现方案**：service 层产出统一事件流（`chunk` / `done` / `error` / `tool_call` / `confirm_request` / `ask_user`），HTTP 层只负责把事件转成 SSE 帧；核心是一个**传输无关的 runner**。
 
-**为什么改**：同一个 runner 以后能换传输方式（WebSocket / CLI）而不用改业务代码——这也是坑 01 选 SSE 后仍保留的抽象。事件流定义在 `common/event.py`，是 service（生产者）与 API（消费者）的唯一契约。
+**为什么改**：同一个 runner 以后能换传输方式（WebSocket / CLI）而不用改业务代码——这也是 01 选 SSE 后仍保留的抽象。事件流定义在 `common/event.py`，是 service（生产者）与 API（消费者）的唯一契约。
 
 **影响范围**：`common/event.py`、`service/*`、`router/*` 的分层；前端 `converge-web` 可直接对接。
 
@@ -34,15 +34,15 @@
 
 ## 二、数据模型
 
-### 03. 审计字段用 user_id 替代 nickname
+### 03. 审计字段从五件套扩到七件套
 
-**原方案**：`created_at` / `updated_at` / `created_user_nickname` / `updated_user_nickname` / `deleted_at` 五件套。
+**原方案**：5 个字段——`created_at` / `updated_at` / `created_user_nickname` / `updated_user_nickname` / `deleted_at`。
 
-**现方案**：保留五件套，但两个审计人字段改为 `created_user_id` / `updated_user_id`（`String(64)`、nullable、无外键），`deleted_at` 保留。
+**现方案**：7 个字段——保留原 5 个，新增 `created_user_id` / `updated_user_id`（`String(64)`、nullable、无外键）。`deleted_at` 继续保留。
 
-**为什么改**：用户名可以修改，用 nickname 做审计会失真；用户 id 不可变，才是正确的审计锚点。`deleted_at` 比 `is_deleted` 更合适——它同时记录"是否删除"和"何时删除"。无外键是因为没有 users 表、多用户权限明确列为不做（plan 7.2）。
+**为什么改**：用户名可以修改，只靠 nickname 做审计会失真；用户 id 不可变，是更准确的审计锚点，所以补上 id 字段。nickname 字段仍保留——代码注释写明"七件套是公司规范，一张业务表都不能漏"，两者共存而非互相替换。`deleted_at` 优于 `is_deleted`（0/1），因为它能审计"什么时候删的"；无外键是因为项目里没有 users 表、多用户权限明确列为不做。
 
-**影响范围**：`store/model.py` 的 `TimestampMixin`，迁移脚本。全库 grep 确认无业务代码读写这两个字段，改名零风险。
+**影响范围**：`store/model.py` 的 `TimestampMixin`（所有业务表统一继承）、迁移脚本。
 
 ### 04. `session.model` → `message.model`
 
@@ -68,7 +68,7 @@
 
 **原方案**：`message` 表上同时有 `UniqueConstraint("session_id", "seq")`、`Index("idx_messages_session_seq", ...)`，以及 `session_id` 列的 `index=True`。
 
-**现方案**：只保留 UNIQUE 约束，删掉显式 Index 和 `index=True`（`__table_args__` 单元素元组保留尾逗号，移除未用的 `Index` 导入）。
+**现方案**：只保留 UNIQUE 约束，删掉显式 Index 和 `index=True`。
 
 **为什么改**：PostgreSQL 的 UNIQUE 约束会自动建 `(session_id, seq)` 唯一索引，两个额外索引完全冗余——白白占空间、拖慢写入。UNIQUE 同时保证 seq 在会话内唯一（配合 `append_message` 的 `FOR UPDATE` 锁，是数据正确性的第二道防线）。
 
@@ -84,51 +84,11 @@
 
 **影响范围**：`store/model.py` 的 RecentFile；后续阶段 `list_recent_files` 工具签名要加 `session_id` 参数（阶段 5/6）。
 
-### 08. 项目改名 Converge，但数据库名保持 `mini_agent`
-
-**原方案**：跟随项目名，数据库名一度想改成 `converge`。
-
-**现方案**：项目名/仓库名改为 Converge、容器名改为 `converge-pg`，但数据库名 `mini_agent` 保持不动。
-
-**为什么改**：改数据库名会断掉现有数据和所有连接串，收益只是名字好看。容器名可以改（不影响数据），库名不该动。
-
-**影响范围**：`docker-compose.yaml`、`README.md`、GitHub 仓库名 `deuord/Converge`；`.env` 连接串不变。
-
 ---
 
-## 三、命名 / 分层
+## 三、命名 / 分层（仅保留影响架构的）
 
-### 09. ORM `Session` → `SessionRow`
-
-**原方案**：ORM 数据行类叫 `Session`，与 SQLAlchemy 的 `Session`（DB 连接）、`service.runtime.Session`（内存状态袋）三处同名。
-
-**现方案**：ORM 行改名 `SessionRow`（`__tablename__` 仍是 `session`，不动数据库）；DB 连接保留别名 `DbSession`。
-
-**为什么改**：三个同名概念导致 `NameError: name 'Session' is not defined. Did you mean: 'DbSession'?`，读代码也迷糊。Row = 表里一行，语义直白。
-
-**影响范围**：`store/model.py`、`store/session_store.py`、`service/session.py`。**教训**：批量改名后要逐处核对，正则误伤过 `from sqlalchemy.orm import Session as DbSession`（见文末备注）。
-
-### 10. `runtime.Session` → `RuntimeSession`
-
-**原方案**：内存状态袋类叫 `Session`，与 ORM / DB 的同名。
-
-**现方案**：改名 `RuntimeSession`（文件名 `service/runtime.py` 与 `get_or_create` 不动）。
-
-**为什么改**：同上，消歧义。当时 `chat_service.py` / `routes_chat.py` 还没写，改名零成本，越早越省事。
-
-**影响范围**：`service/runtime.py` 的类定义、注册表类型、返回类型。
-
-### 11. `llm/openai_compat.py` → `llm/chat_stream.py`
-
-**原方案**：文件叫 `openai_compat.py`，容易被误认为应挪进 `common/`（因为 `common/` 目录里工具多）。
-
-**现方案**：保留 `llm/` 目录，文件改名 `chat_stream.py`。
-
-**为什么改**：`common/` 放无外部依赖的通用工具（pagination / response / event / logging），而这个文件强依赖 openai SDK + `models.yaml` 配置，挪进去会污染通用层。"目录只有一个文件"不等于放错位置——按依赖归属分层，不按文件数量。文件名对齐职责（它就是个流式调用）。
-
-**影响范围**：`llm/chat_stream.py`、`service/chat.py` 的 import。
-
-### 12. `api/` → `router/`，路由注册从装饰器 → `add_api_route` 集中注册
+### 08. `api/` → `router/`，路由注册从装饰器 → `add_api_route` 集中注册
 
 **原方案**：照参考项目用 `api/routes_*.py`，每个端点用 `@router.post` 装饰器贴着 handler 写。
 
@@ -136,9 +96,9 @@
 
 **为什么改**：贴合用户写 Go（gin）的习惯——路由注册排一块、实现排一块，一眼看全。`@router.post` 装饰器做不到（注册必须贴在函数上方），`add_api_route` 才行。这是组织方式偏好，与前端复用无关（安全优化区）。
 
-**影响范围**：整个 API 层。**注意**：`add_api_route` 不自动推断 HTTP 方法，`methods=[...]` 必须显式写；占位符 `...` 不能原样留（会报 `An endpoint must be a callable`）。
+**影响范围**：整个 API 层。**注意**：`add_api_route` 不自动推断 HTTP 方法，`methods=[...]` 必须显式写。
 
-### 13. schema / `_sse` 从 router 抽到独立文件
+### 09. schema / `_sse` 从 router 抽到独立文件
 
 **原方案**：`router/chat.py`、`router/session.py` 里混着入参模型（`ChatRequest`）、出参模型（`SessionOut` / `MessageOut`）、SSE 序列化函数 `_sse`。
 
@@ -150,70 +110,20 @@
 
 ---
 
-## 四、工程 / 配置
+## 四、配置
 
-### 14. 日志分三层，当前只做 L1
-
-**原方案**：纠结"日志是不是要起几个容器"、"要不要上 Grafana 面板"。
-
-**现方案**：明确三层——L1 structlog JSON → stdout（现在做，零容器）；L2 指标埋点 `obs.py` + `/api/metrics`（中期）；L3 Grafana 可视化（容器，后期）。当前只做 L1。
-
-**为什么改**：基础设施复杂度要匹配部署规模——单进程单用户场景下 stdout + grep 足够。参考项目 docker-compose 只有 postgres 一个容器、没有日志容器；plan 把 Prometheus+Grafana 列为 7.4 后期迭代项、不阻塞主线；`obs.py` 埋点只规划未实现。
-
-**影响范围**：`common/logging.py`（`setup_logging` + `RequestLogMiddleware`，X-Request-ID）。L2/L3 保留在 [plan-common.md](plan-common.md) 7.4。
-
-### 15. logger 不抽公共模块，每文件各写一行
-
-**原方案**：觉得 `logger = structlog.get_logger(__name__)` 到处重复，想抽成公共 logger。
-
-**现方案**：保留每个文件各写一行；只删掉 `router/session.py` 里定义了却没用到的那行。
-
-**为什么改**：实测 `structlog.get_logger()` 不传参会丢失 logger 来源字段；`__name__` 是日志来源标识。抽到 `common/log.py` 后 `__name__` 在那里求值，所有日志都会显示成 `common.log`，除非用 `inspect` 查调用栈（慢且魔法）。参考项目也是逐文件写。清晰、无魔法，胜过省几行。
-
-**影响范围**：`common/logging.py`、`common/response.py`、`service/chat.py`、`router/*.py`。
-
-### 16. `expire_on_commit=False`
+### 10. `expire_on_commit=False`
 
 **原方案**：`sessionmaker` 默认 `expire_on_commit=True`。
 
 **现方案**：显式设 `expire_on_commit=False`（`autoflush=False`；`autocommit` 是 SQLAlchemy 2.x 的废弃 no-op，可省）。
 
-**为什么改**：commit 后 True 会expire所有属性，下次访问触发 SELECT；在 FastAPI 的 `get_db()` 依赖模式里，响应序列化发生在 session 关闭后，访问已 expire 的对象会抛 `DetachedInstanceError`。False 保留提交时的快照，序列化安全；要最新值手动 refresh。
+**为什么改**：commit 后 True 会 expire 所有属性，下次访问触发 SELECT；在 FastAPI 的 `get_db()` 依赖模式里，响应序列化发生在 session 关闭后，访问已 expire 的对象会抛 `DetachedInstanceError`。False 保留提交时的快照，序列化安全；要最新值手动 refresh。
 
 **影响范围**：`store/db.py` 的 `SessionLocal`。
-
-### 17. 依赖按需加（YAGNI），不一次性抄全
-
-**原方案**：想过把参考项目 pyproject 里全部 13 个依赖一次性复制过来。
-
-**现方案**：按需加——写 import → `ModuleNotFoundError` → `uv add 库名`。阶段 1 只加 fastapi，阶段 2 pydantic-settings/pyyaml/python-dotenv，阶段 3 sqlalchemy/psycopg[binary]/alembic，阶段 5 openai，阶段 8 uvicorn，阶段 9 pytest/httpx/ruff/pre-commit（dev）。
-
-**为什么改**：写代码时不可能预知会用到什么，提前堆一堆没用的依赖只会污染 lock 文件、制造"这个包干嘛用的"困惑。uv 会自动写版本号，加依赖本来就是一行命令的事。
-
-**影响范围**：`pyproject.toml`、`uv.lock`。**配套教训**：`uv add` 只加独立第三方包；标准库模块（`select` / `datetime` / `logging` / `uuid`）和已装库里的函数只写 import，绝不 `uv add`。
-
-### 18. 端口 5433 → 5434，容器名 → `converge-pg`
-
-**原方案**：照参考项目用 5433 端口、容器名 `mini-agent-copy-pg`。
-
-**现方案**：端口 5434、容器名 `converge-pg`（后来项目改名时又改为 `converge-pg` 对应的 clean 名，库名仍是 `mini_agent`）。
-
-**为什么改**：5433 被参考项目正在运行的容器占用，直接撞端口（5433 连接被拒），所以新项目改用 5434；容器名带 `copy` 也不合适。
-
-**影响范围**：`docker-compose.yaml`、`.env` / `config/setting.py` 的默认连接串、`alembic.ini` 的 `sqlalchemy.url`。
-
----
-
-## 备注：两个"当时误判、后来纠正"的记录
-
-这两条不是方案变更，而是**排查方向被带偏过**，记在这里避免重蹈覆辙：
-
-- **`def list` 遮蔽 vs TypeAlias**：曾把 `AsyncIterator[Event]` 的 PyCharm 红线"泛型类型的形参必须为类型"误判成 `SessionStore.list` 遮蔽内建 `list`，改了 `builtins.list` 却没解决。真正原因是 `Event = ...` 未标注为类型别名，按 PEP 613 改成 `Event: TypeAlias = ...` 才对。**教训：运行时 import 成功 ≠ 静态检查通过，两者要用各自工具验证。**
-
-- **`app.routes` 看不到路由**：曾以为 `include_router` 没注册成功，其实是 FastAPI 0.165 把子路由放进惰性包装，`app.routes` 不直接展开——用 `TestClient` 发真实请求验证即可，别靠打印路由表判断。
 
 ---
 
 ## 收尾
 
-按阶段分布：架构/传输 01–02、数据模型 03–08、命名/分层 09–13、工程/配置 14–18。遇到新的方案调整，从 19 往下编号追加，保持「原方案 / 现方案 / 为什么改 / 影响范围」四段式。
+按阶段分布：架构/传输 01–02、数据模型 03–07、分层 08–09、配置 10。遇到新的方案调整，从 11 往下编号追加，保持「原方案 / 现方案 / 为什么改 / 影响范围」四段式。
