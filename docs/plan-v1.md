@@ -261,15 +261,67 @@ v1.2:能新建、切换、列出多个会话,历史消息不丢
 ## 实现记录（补细节区）
 
 > 本节记录相对原规划的实际落地决策与偏差，随实现推进持续补充。
+> 每条按「原方案 → 后果 → 原因 → 现方案」记，编号连续，新决策往下追加。
 
-### v1 实际决策
+### 01. 审计字段从五件套扩到七件套
 
-1. **审计字段从五件套扩到七件套**：在公司规范五件套 `created_at` / `updated_at` / `created_user_nickname` / `updated_user_nickname` / `deleted_at` 基础上，新增 `created_user_id` / `updated_user_id`（ nickname 两个**仍保留**，两者并存——代码注释写明"七件套是公司规范，一张业务表都不能漏"）。用户名可修改，只靠 nickname 审计会失真，故补上不可变的 user_id 作锚点。库中没有 users 表（多用户权限明确不做），故不加外键，留空。`deleted_at` 保留（审计删除时刻，优于 `is_deleted` 的 0/1）。
-2. **主键用 `Identity(always=True)` 写进 model.py**：SQLAlchemy autogenerate 原生生成 `GENERATED ALWAYS AS IDENTITY`，迁移脚本零手改。早期靠 autogenerate 出 BIGSERIAL 再手工补 SQL，已废弃——意图写进唯一真相源（model.py）才是正解。
-3. **删掉 `session.model`，模型归属下沉到 `message.model`**：session.model 只在建会话时写入、没人读，真正的模型选择是每次请求带 `ChatRequest.model`。前端 SessionSummary.model 声明也删了，复用不受影响。用增量迁移 `8bbc8f1ef7f6_auto` 加列/删列，没重建表。
-4. **router 注册集中 + schema/sse 拆分**：每个路由文件里 `_register()` 在上、handler 在下、末尾调用，像 Go gin 那样"路由排一排"。入参/出参抽到 `router/schema.py`，SSE 编码抽到 `router/sse.py`。`_stream` 留在 chat.py（搬去 service 会破坏传输无关）。
-5. **logger 逐文件写 `structlog.get_logger(__name__)`**：`__name__` 是日志来源标识，抽成公共 logger 会让所有日志都显示成公共模块名（或得靠 inspect 查栈，慢且魔法）。唯一清掉的是 router/session.py 里没用到的那行。
-6. **SSE 首帧发 `session` 事件带 session_id**：新建会话时前端还不知道 id，首帧告知，后续 chunk / done 靠它对应。
-7. **测试 38 个用例**：pytest + httpx + ruff + pre-commit，LLM 用假流替换；`[tool.ruff]` 排除 migrations（已应用的施工记录不改）、忽略 UP040（保留 `Event: TypeAlias` 写法，PyCharm 对 PEP695 语法识别不稳）。
-8. **SQLAlchemy `expire_on_commit=False`**：`sessionmaker` 显式设 False + `autoflush=False`（`autocommit` 是 2.x 废弃 no-op，省掉）。默认的 True 会在 commit 后 expire 所有属性，FastAPI `get_db()` 依赖模式下响应序列化发生在 session 关闭后，访问已 expire 的对象抛 `DetachedInstanceError`；False 保留提交时快照，序列化安全，要最新值手动 refresh。
-9. **WS → HTTP + SSE、传输无关 runner**：v1.1 原定 WebSocket，v2.1 修正为全程 HTTP + SSE（见 [plan-v1.md](plan-v1.md) 1.1、[plan-v2.md](plan-v2.md) 2.5，ADR-0002 见 [plan-common.md](plan-common.md) 6.6）；业务逻辑抽成传输无关 runner，service 产事件流、HTTP 层只转 SSE（架构背景，来源参考项目 plan）。
+- **原方案**：公司规范五件套 `created_at` / `updated_at` / `created_user_nickname` / `updated_user_nickname` / `deleted_at`。
+- **后果**：用户名可以修改，改过名后只靠 nickname 无法锁定同一个人，审计会失真——缺少不可变的身份锚点。
+- **原因**：审计需要一个不随用户改名而变的标识，nickname 天生不满足；user_id 不可变，才是可靠锚点。
+- **现方案**：保留原五件套（代码注明"七件套是公司规范，一张业务表都不能漏"），**新增** `created_user_id` / `updated_user_id`（`String(64)`、nullable、无外键），两者**并存**共七件套。库中无 users 表（多用户权限明确不做）故不加外键、留空。`deleted_at` 继续保留（能审计"什么时候删的"，优于 `is_deleted` 的 0/1）。见 `store/model.py` 的 `TimestampMixin`。
+
+### 02. 主键用 `Identity(always=True)` 写进 model.py
+
+- **原方案**：`mapped_column(BigInteger, primary_key=True)`，autogenerate 产出 BIGSERIAL，每次迁移后手写 `ALTER TABLE ... DROP DEFAULT` + `ADD GENERATED ALWAYS AS IDENTITY` 补成 IDENTITY。
+- **后果**："我要 IDENTITY"的意图只在开发者脑子里、没写进 model.py，每次迁移都要手补 SQL，易漏易错，违背"model.py 是唯一真相源"。
+- **原因**：autogenerate 只按模型声明生成，模型不声明 IDENTITY 它就只能给 BIGSERIAL。
+- **现方案**：model.py 里声明 `mapped_column(BigInteger, Identity(always=True), primary_key=True)`，autogenerate 原生产出 `GENERATED ALWAYS AS IDENTITY`，迁移脚本零手改。`always=True` 对齐参考项目（全库无手动插 id）。
+
+### 03. 删掉 `session.model`，模型归属下沉到 `message.model`
+
+- **原方案**：模型绑在会话上（`session.model`，建会话时写入），注释声称"会话级模型切换"。
+- **后果**：`session.model` 写完从没被读过，真正决定调哪个模型的是请求参数 `ChatRequest.model`——字段是假概念、误导；前端 `SessionSummary.model` 也只是声明未读取。
+- **原因**：模型其实是每次发送时选的（前端 ModelSelect 每次 send 传 model），归属消息而非会话。
+- **现方案**：删 `session.model`、加到 `message.model`，模型随每次请求传；用增量迁移 `8bbc8f1ef7f6_auto` 加列/删列，没重建表；前端多余声明删掉不影响复用。
+
+### 04. router 注册集中 + schema/sse 拆分
+
+- **原方案**：照参考用 `api/routes_*.py`，`@router.post` 装饰器贴着 handler 写，schema 和 `_sse` 都塞在路由文件里。
+- **后果**：路由注册散在各函数上方、不能一眼看全端点；router 层混杂入参/出参与 SSE 序列化，职责不单一。
+- **原因**：用户写 Go（gin）的习惯是"注册排一块、实现排一块"；`@router` 装饰器做不到集中注册，`add_api_route` 才行。
+- **现方案**：目录改 `router/`（单数文件名），用 `router.add_api_route()` 把注册集中在 `_register()`（上方）、handler 在下、末尾调用；schema 抽到 `router/schema.py`、SSE 编码抽到 `router/sse.py`。`_stream` 留在 `chat.py`（搬去 service 会破坏传输无关）。注意 `add_api_route` 的 `methods=[...]` 必须显式写。
+
+### 05. logger 逐文件写 `structlog.get_logger(__name__)`
+
+- **原方案**：曾考虑抽一个公共 logger 模块，各文件统一 import。
+- **后果**：抽公共后所有日志来源都显示成公共模块名，或得靠 `inspect` 查调用栈（慢且魔法），反而丢失真实的日志来源。
+- **原因**：`__name__` 是日志来源标识，`get_logger()` 不传参则日志没有来源字段；这个值必须在各文件本地求值才有意义。
+- **现方案**：每文件各写一行 `logger = structlog.get_logger(__name__)`（参考项目同样如此）；只清掉 `router/session.py` 里没用到的那行。
+
+### 06. SSE 首帧发 `session` 事件带 session_id
+
+- **原方案**：SSE 直接开始吐 `chunk` / `done`，隐含"前端已知 session_id"。
+- **后果**：新建会话时前端拿不到 id，后续消息无法对应到这个会话（刷新、续接时断链）。
+- **原因**：自动建会话发生在服务端，前端发起请求时还没有 id。
+- **现方案**：首帧先发 `session` 事件带 `session_id`，前端记下，后续 `chunk` / `done` 靠它对应。
+
+### 07. 测试 38 个用例
+
+- **原方案**：初版没有测试目录，LLM 调用依赖真实 key、无法在测试里跑。
+- **后果**：改一行代码只能手动开浏览器验证，回归靠肉眼；ruff 未配时迁移脚本一堆报错。
+- **原因**：需要一张能离线重复跑的回归网，且 LLM 必须可替换。
+- **现方案**：pytest + httpx + ruff + pre-commit，共 38 用例；LLM 用假流 monkeypatch `service.chat.chat_stream`；`[tool.ruff]` 排除 migrations（已应用的施工记录不改）、忽略 UP040（保留 `Event: TypeAlias` 写法，PyCharm 对 PEP695 语法识别不稳）。
+
+### 08. SQLAlchemy `expire_on_commit=False`
+
+- **原方案**：`sessionmaker` 用默认的 `expire_on_commit=True`。
+- **后果**：commit 后所有属性被标记过期，FastAPI `get_db()` 依赖模式下响应序列化发生在 session 关闭后，访问已过期的对象抛 `DetachedInstanceError`。
+- **原因**：True 的设计是"下次访问重新 SELECT 拿最新值"，但在 session 已关闭的场景下这个延迟加载无从执行。
+- **现方案**：显式设 `expire_on_commit=False` + `autoflush=False`（`autocommit` 是 2.x 废弃 no-op，省掉），保留提交时快照、序列化安全；要最新值手动 refresh。见 `store/db.py`。
+
+### 09. WS → HTTP + SSE、传输无关 runner
+
+- **原方案**：v1.1 定 WebSocket 做实时通道，理由是"确认流程要服务器主动推、客户端回，SSE 单向凑不了"。
+- **后果**：长连接要粘性会话、心跳、重连、多实例广播，运维复杂；而这个理由本身并不成立。
+- **原因**：确认不需要长连接——回合状态落服务端、断点后新请求续跑即可；SSE 走标准 HTTP，CDN / 网关 / 鉴权 / 限流 / 重试全部白拿。
+- **现方案**：全程 HTTP + SSE（`POST /api/chat` + `StreamingResponse` + `text/event-stream`），确认/提问走服务端断点续跑，WS 端点删除；业务逻辑抽成传输无关 runner，service 产事件流、HTTP 层只转 SSE。来源为参考项目 plan 的历史决策（见 [plan-v1.md](plan-v1.md) 1.1、[plan-v2.md](plan-v2.md) 2.5，ADR-0002 见 [plan-common.md](plan-common.md) 6.6）。
