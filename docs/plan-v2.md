@@ -83,7 +83,7 @@ uv run alembic upgrade head                       # 应用到库
 
 统一规范:所有业务表七件套必备(TimestampMixin 继承):
   - created_at / updated_at TIMESTAMPTZ NOT NULL(自动填)
-  - created_user_id / updated_user_id VARCHAR(64) NULL(审计用,单用户暂不填)。注意:原方案是 created_user_nickname / updated_user_nickname,但用户名可修改、审计字段应指向不可变的 id,故改为 *_user_id;本项目无 users 表(多用户权限明确不做),故不建外键、留 NULL
+  - created_user_nickname / updated_user_nickname VARCHAR(64) NULL + created_user_id / updated_user_id VARCHAR(64) NULL(审计用,单用户暂不填)。七件套=公司规范五件套(nickname 两个保留)+新增的 user_id 两个;用户名可修改,故补上不可变的 id 作审计锚点,两者并存而非替换;本项目无 users 表(多用户权限明确不做),故不建外键、留 NULL
   - deleted_at TIMESTAMPTZ NULL(软删:NULL=存活,非 NULL=已删除时刻 UTC;查询统一 WHERE deleted_at IS NULL)
   为什么 deleted_at 比 deleted(0/1)好:能审计"什么时候删的";查询稍麻烦但换了审计能力,公司规范选前者。
   主键统一 id BIGINT GENERATED ALWAYS AS IDENTITY:用 SQLAlchemy 的 Identity(always=True) 写进 ORM 模型,alembic autogenerate 原生生成,无需事后手改迁移脚本([见 2.4](plan-v2.md) 存储基建)。
@@ -96,7 +96,9 @@ CREATE TABLE recent_file (
     accessed_at TIMESTAMPTZ NOT NULL DEFAULT now(),        -- 业务时间:访问发生时刻
     created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
-    created_user_id VARCHAR(64),                          -- 审计:创建用户 id(不可变,用户名可改故不用 nickname)
+    created_user_nickname VARCHAR(64),                    -- 审计:公司规范保留(用户名可改)
+    updated_user_nickname VARCHAR(64),                    -- 审计:公司规范保留(用户名可改)
+    created_user_id VARCHAR(64),                          -- 审计:创建用户 id(不可变,补 nickname 之不足作锚点)
     updated_user_id VARCHAR(64),                          -- 审计:最后更新用户 id
     deleted_at TIMESTAMPTZ                                 -- 软删除:NULL=存活,非 NULL=已删除
 );
@@ -141,7 +143,7 @@ message.seq 生成策略(并发安全,应用层事务内完成):
 sessions 软删除(为什么不用硬删):
   - 桌面助手,用户误删对话历史无法恢复(LLM 对话记录很珍贵)
   - 真清理用定时任务扫 deleted_at > 30 天前的 → 硬删
-  - 所有业务表七件套 created_at/updated_at/created_user_id/updated_user_id/deleted_at 必备(TimestampMixin 继承),一张都不能漏
+  - 所有业务表七件套 created_at/updated_at/created_user_nickname/updated_user_nickname/created_user_id/updated_user_id/deleted_at 必备(TimestampMixin 继承),一张都不能漏
   - messages 表也有 deleted_at 列但 session 软删时 messages 自然不可见,级联硬删留着给定时任务用
 
 为什么 messages 独立表而不是 JSONB 整存:

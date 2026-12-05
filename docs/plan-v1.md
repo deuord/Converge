@@ -264,10 +264,12 @@ v1.2:能新建、切换、列出多个会话,历史消息不丢
 
 ### v1 实际决策
 
-1. **审计字段用 `created_user_id` / `updated_user_id`，不用 nickname**：用户名可修改，user_id 不可变，审计留痕更可靠。参考项目这两列从没人读写，改名零风险。库中没有 users 表（多用户权限明确不做），故不加外键，留空。`deleted_at` 保留（审计删除时刻）。
+1. **审计字段从五件套扩到七件套**：在公司规范五件套 `created_at` / `updated_at` / `created_user_nickname` / `updated_user_nickname` / `deleted_at` 基础上，新增 `created_user_id` / `updated_user_id`（ nickname 两个**仍保留**，两者并存——代码注释写明"七件套是公司规范，一张业务表都不能漏"）。用户名可修改，只靠 nickname 审计会失真，故补上不可变的 user_id 作锚点。库中没有 users 表（多用户权限明确不做），故不加外键，留空。`deleted_at` 保留（审计删除时刻，优于 `is_deleted` 的 0/1）。
 2. **主键用 `Identity(always=True)` 写进 model.py**：SQLAlchemy autogenerate 原生生成 `GENERATED ALWAYS AS IDENTITY`，迁移脚本零手改。早期靠 autogenerate 出 BIGSERIAL 再手工补 SQL，已废弃——意图写进唯一真相源（model.py）才是正解。
 3. **删掉 `session.model`，模型归属下沉到 `message.model`**：session.model 只在建会话时写入、没人读，真正的模型选择是每次请求带 `ChatRequest.model`。前端 SessionSummary.model 声明也删了，复用不受影响。用增量迁移 `8bbc8f1ef7f6_auto` 加列/删列，没重建表。
 4. **router 注册集中 + schema/sse 拆分**：每个路由文件里 `_register()` 在上、handler 在下、末尾调用，像 Go gin 那样"路由排一排"。入参/出参抽到 `router/schema.py`，SSE 编码抽到 `router/sse.py`。`_stream` 留在 chat.py（搬去 service 会破坏传输无关）。
 5. **logger 逐文件写 `structlog.get_logger(__name__)`**：`__name__` 是日志来源标识，抽成公共 logger 会让所有日志都显示成公共模块名（或得靠 inspect 查栈，慢且魔法）。唯一清掉的是 router/session.py 里没用到的那行。
 6. **SSE 首帧发 `session` 事件带 session_id**：新建会话时前端还不知道 id，首帧告知，后续 chunk / done 靠它对应。
 7. **测试 38 个用例**：pytest + httpx + ruff + pre-commit，LLM 用假流替换；`[tool.ruff]` 排除 migrations（已应用的施工记录不改）、忽略 UP040（保留 `Event: TypeAlias` 写法，PyCharm 对 PEP695 语法识别不稳）。
+8. **SQLAlchemy `expire_on_commit=False`**：`sessionmaker` 显式设 False + `autoflush=False`（`autocommit` 是 2.x 废弃 no-op，省掉）。默认的 True 会在 commit 后 expire 所有属性，FastAPI `get_db()` 依赖模式下响应序列化发生在 session 关闭后，访问已 expire 的对象抛 `DetachedInstanceError`；False 保留提交时快照，序列化安全，要最新值手动 refresh。
+9. **WS → HTTP + SSE、传输无关 runner**：v1.1 原定 WebSocket，v2.1 修正为全程 HTTP + SSE（见 [plan-v1.md](plan-v1.md) 1.1、[plan-v2.md](plan-v2.md) 2.5，ADR-0002 见 [plan-common.md](plan-common.md) 6.6）；业务逻辑抽成传输无关 runner，service 产事件流、HTTP 层只转 SSE（架构背景，来源参考项目 plan）。

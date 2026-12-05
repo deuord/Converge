@@ -123,7 +123,7 @@ FastAPI 层实现:app/main.py 加全局 exception handler,把 HTTPException / SQ
 | 日志 | structlog JSON 格式 + 标准 logging 模块 | 不手写 jsonl,日志级别自动分级,可配轮转 |
 | LLM 重试 | llm/chat_stream.py 层自动:429/5xx/超时 指数退避 3 次 | 单用户看不到报错自己重试,公司服务才要;指数退避不打爆上游 |
 | Session 持久化 | 直接落 PostgreSQL,表结构 Alembic 管理 | 重启不丢历史,开源项目基本体验 |
-| Session 软删除 | deleted_at TIMESTAMPTZ NULL(NULL=存活,非 NULL=已删除时刻 UTC),DELETE 端点写 deleted_at=now();所有业务表七件套 created_at/updated_at/created_user_id/updated_user_id/deleted_at 必备(TimestampMixin 继承,审计字段用不可变 user_id 而非可改的 nickname);查询统一 WHERE deleted_at IS NULL;定时任务扫 deleted_at 超过 30 天硬删(级联 messages) |  |
+| Session 软删除 | deleted_at TIMESTAMPTZ NULL(NULL=存活,非 NULL=已删除时刻 UTC),DELETE 端点写 deleted_at=now();所有业务表七件套 created_at/updated_at/created_user_nickname/updated_user_nickname/created_user_id/updated_user_id/deleted_at 必备(TimestampMixin 继承,nickname 两个按公司规范保留 + 新增不可变 user_id 作审计锚点,两者并存);查询统一 WHERE deleted_at IS NULL;定时任务扫 deleted_at 超过 30 天硬删(级联 messages) |  |
 | messages.seq 生成 | 应用层事务 FOR UPDATE 锁 session 行 → MAX(seq)+1 → INSERT | 并发安全,asyncio.Lock 协程层串行为主,FOR UPDATE 兜底;一个 session 一个 DB 序列太散不清理 |
 | 命令执行工作目录 | 任意目录 + 每次弹确认 | trae/codex/cursor 主流做法 |
 | md→HTML 输出 | 写回原目录,xxx.md → xxx.html | pandoc、VSCode 导出主流 |
