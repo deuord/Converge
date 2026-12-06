@@ -4,8 +4,6 @@ import time
 import uuid
 
 import structlog
-from starlette.middleware.base import BaseHTTPMiddleware
-from starlette.requests import Request
 
 
 def setup_logging(level: str = "INFO"):
@@ -27,35 +25,67 @@ def setup_logging(level: str = "INFO"):
         cache_logger_on_first_use=True,
     )
 
-class RequestLogMiddleware(BaseHTTPMiddleware):
-    """请求级访问日志:每个请求一行,带 request_id;客户端传 X-Request-ID 就透传,否则自动生成"""
+class RequestLogMiddleware:
+    """请求级访问日志(纯 ASGI 实现):响应消息只"路过"不重放,SSE 流式响应逐帧透传
 
-    async def dispatch(self, request: Request, call_next):
-        request_id = request.headers.get("X-Request-ID") or uuid.uuid4().hex[:12]
-        structlog.contextvars.bind_contextvars(request_id=request_id)
+    不用 BaseHTTPMiddleware 的原因:它会把响应体拆进内存管道、再包一层迭代器重放,
+    对 SSE 这种逐帧下发的流既增加每帧调度开销,又让 duration 在首帧时就打完日志。
+    这里直接包 send:start 处贴 X-Request-ID,最后一条 body(more_body=False)时记日志。
+    """
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        headers = {
+            k.decode("latin-1").lower(): v.decode("latin-1")
+            for k, v in scope.get("headers", [])
+        }
+        request_id = headers.get("x-request-id") or uuid.uuid4().hex[:12]
+        token = structlog.contextvars.bind_contextvars(request_id=request_id)
         logger = structlog.get_logger("common.request")
         start = time.perf_counter()
+        status_code = None
+
+        async def send_wrapper(message):
+            nonlocal status_code
+            if message["type"] == "http.response.start":
+                status_code = message["status"]
+                resp_headers = list(message.get("headers", []))
+                if not any(k.lower() == b"x-request-id" for k, _ in resp_headers):
+                    resp_headers.append((b"X-Request-ID", request_id.encode()))
+                message = {**message, "headers": resp_headers}
+
+            await send(message)
+
+            if (
+                message["type"] == "http.response.body"
+                and not message.get("more_body", False)
+            ):
+                logger.info(
+                    "request",
+                    method=scope["method"],
+                    path=scope["path"],
+                    status=status_code,
+                    duration_ms=round((time.perf_counter() - start) * 1000, 1),
+                )
+
         try:
-            response = await call_next(request)
-            logger.info(
-                "request",
-                method=request.method,
-                path=request.url.path,
-                status=response.status_code,
-                duration_ms=round((time.perf_counter() - start) * 1000, 1),
-            )
-            response.headers["X-Request-ID"] = request_id
-            return response
+            await self.app(scope, receive, send_wrapper)
         except Exception as exc:
             # 走到这的是没被异常处理器兜住的(如流中途断掉);记一条再抛给上层
             logger.error(
                 "request_failed",
-                method=request.method,
-                path=request.url.path,
+                method=scope["method"],
+                path=scope["path"],
                 duration_ms=round((time.perf_counter() - start) * 1000, 1),
                 error=str(exc),
                 exc_info=(type(exc), exc, exc.__traceback__),
             )
             raise
         finally:
-            structlog.contextvars.clear_contextvars()
+            structlog.contextvars.reset_contextvars(**token)

@@ -106,6 +106,8 @@ data: {"type": "done"}
 
 错误以 `{"type": "error", "code": ..., "message": ...}` 帧返回（流开始后 HTTP 状态码已发出，无法再改，所以用 error 帧表示终态）。
 
+响应头带 `Cache-Control: no-cache` / `X-Accel-Buffering: no`（禁代理缓冲）+ `X-Request-ID`；空闲超过 15 秒服务端会发 `: ping` 注释帧保活，前端 SSE parser 自动忽略，不是业务事件。
+
 ## 项目结构
 
 ```
@@ -121,7 +123,7 @@ docs/      plan.md：设计与路线图
 main.py    FastAPI 入口：装配日志 / 异常处理 / 请求日志 / 路由
 ```
 
-分层原则：service 只产出 `common/event` 里定义的事件，不依赖 HTTP；router 只做协议转换，不写业务。审计字段用 `created_user_id` / `updated_user_id`（而非可改的用户昵称），并保留 `deleted_at` 做软删时间。
+分层原则：service 只产出 `common/event` 里定义的事件，不依赖 HTTP；router 只做协议转换，不写业务。审计字段是七件套并存：`created_user_nickname` / `updated_user_nickname`（公司规范快照）+ `created_user_id` / `updated_user_id`（不可变身份锚点），并保留 `deleted_at` 做软删时间；见 `store/model.py` 的 `TimestampMixin` 与 `docs/plan-v1.md` 实现记录 01。
 
 ## 开发
 

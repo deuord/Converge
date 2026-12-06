@@ -325,3 +325,31 @@ v1.2:能新建、切换、列出多个会话,历史消息不丢
 - **后果**：长连接要粘性会话、心跳、重连、多实例广播，运维复杂；而这个理由本身并不成立。
 - **原因**：确认不需要长连接——回合状态落服务端、断点后新请求续跑即可；SSE 走标准 HTTP，CDN / 网关 / 鉴权 / 限流 / 重试全部白拿。
 - **现方案**：全程 HTTP + SSE（`POST /api/chat` + `StreamingResponse` + `text/event-stream`），确认/提问走服务端断点续跑，WS 端点删除；业务逻辑抽成传输无关 runner，service 产事件流、HTTP 层只转 SSE。来源为参考项目 plan 的历史决策（见 [plan-v1.md](plan-v1.md) 1.1、[plan-v2.md](plan-v2.md) 2.5，ADR-0002 见 [plan-common.md](plan-common.md) 6.6）。
+
+### 10. LLM client 改为模块级缓存复用（每次调用新建 → 建一次用到进程结束）
+
+- **原方案**：chat_stream 每次调用都在函数内 `AsyncOpenAI(...)` 新建 client，finally 里 `await client.close()`；注释里自认"生产上常见做法是模块级复用，后续小优化"。
+- **后果**：AsyncOpenAI 内部包着 httpx.AsyncClient 连接池，每次新建 = DNS + TCP + TLS 全部重新握手、连接无法复用；并发/高频时延迟数量级恶化，遗漏 close 会 socket 耗尽。本地单用户无感，服务端并发才暴露。
+- **原因**：客户端实例是连接池的载体，不复用实例＝每个请求从零建连；TCP/TLS 握手是固定成本，与请求内容无关。
+- **现方案**：模块级 `_clients: dict[str, tuple[asyncio.AbstractEventLoop, AsyncOpenAI]]`，key = models.yaml 的模型别名（每个模型 base_url/api_key 不同，各建一个、不能全局共用一个）；`_get_client()` 缓存命中直接复用、首次才创建。见 [llm/chat_stream.py](llm/chat_stream.py)。
+
+### 11. LLM client 关闭移到 lifespan shutdown，防跨 event loop 复用
+
+- **原方案**：chat_stream 的 finally 里每次调用后都关闭客户端。
+- **后果**：client 已进模块级缓存，每次调用就 close 缓存成摆设；若改做全局单例，测试里多次 `asyncio.run()` 会报 "RuntimeError: Event loop is closed"——旧 loop 建的 client 被拿到新 loop 用。
+- **原因**：async 客户端绑定创建它的 event loop；uvicorn 单进程单 loop 下全局缓存安全，测试/脚本等多次起 loop 的环境不安全（LangChain 同源教训，按"每模型、每 loop 一个 client"处理）。
+- **现方案**：finally 只关 SSE 流不关 client；新增 `close_clients()`，由 main.py lifespan 的 yield 之后调用统一回收连接池；`_get_client` 记录创建时的 loop，loop 变化则弃旧建新（判断 `entry[0] is loop`）。见 [llm/chat_stream.py](llm/chat_stream.py)、[main.py](main.py)。
+
+### 12. LLM 重试/超时参数与 plan §1.2 对齐确认
+
+- **原方案**：注释声称"超时 120s"，代码却未传 timeout（走 SDK 默认 600s）；`max_retries=3` 显式设置。
+- **后果**：注释与实现不符，维护者会误判超时行为；若 SDK 重试含 400/401/403，会与"4xx 不重试"的规划冲突、把必失败请求反复打上游。
+- **原因**：openai SDK 默认只重试 408/409/429、5xx 与网络错误，400/401/403 天然不重试；退避 0.5s 起指数增长、8s 封顶（与规划的 1/2/4s 同一思路，SDK 节奏不可配置）；timeout 默认 600s 对长思考场景过长。
+- **现方案**：client 创建补 `timeout=120.0` 与注释一致；`max_retries=3` 与 plan §1.2"最多重试 3 次、400/401/403 不重试"天然对齐，无需额外配置。见 [llm/chat_stream.py](llm/chat_stream.py) 的 `_get_client`。
+
+### 13. SSE 补禁缓冲响应头与空闲心跳
+
+- **原方案**：`StreamingResponse` 只声明 `text/event-stream`，无禁缓存/禁代理缓冲头，也没有保活帧。
+- **后果**：经 nginx / 反向代理时首帧与 chunk 被攒着不到底，前端长时间白屏；大模型首 token 前静默数十秒会被代理或客户端当死连接掐断；用户看到网络错误而非业务错误。
+- **原因**：SSE 是 HTTP 流，代理默认缓冲响应且对空闲连接有超时；只有响应头与周期性注释帧能同时解决「缓冲」和「空闲」。
+- **现方案**：`router/chat.py` 的 `chat` 加 `Cache-Control: no-cache` / `X-Accel-Buffering: no`；`_stream` 用 `asyncio.wait_for(events.__anext__(), timeout=15)` 包住事件迭代，超时就 `yield ": ping\n\n"` 注释帧（前端 `SSEParser` 只认 `data:` 行，自动忽略）；心跳随流结束自然终止。见 [router/chat.py](router/chat.py)、[src/api/sse.ts](../Converge-web/src/api/sse.ts)。

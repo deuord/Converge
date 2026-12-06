@@ -7,6 +7,7 @@ from fastapi import FastAPI
 from common.logging import RequestLogMiddleware, setup_logging
 from common.response import register_exception_handlers
 from config.setting import get_setting
+from llm.chat_stream import close_clients
 from router.chat import router as chat_router
 from router.health import router as health_router
 from router.session import router as session_router
@@ -21,6 +22,8 @@ async def lifespan(app: FastAPI):
     # 启动即检查 DB 连通:库没起/连接串配错,启动就报错,不要等第一个请求
     ping()
     yield
+    # 关停:回收 llm/chat_stream 模块级缓存的全部 LLM client(连接池干净收尾)
+    await close_clients()
 
 
 app = FastAPI(title="Converge", lifespan=lifespan)

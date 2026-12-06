@@ -15,21 +15,21 @@
 
 | 层 | 记什么 | 在哪埋 | 接入切片 |
 | --- | --- | --- | --- |
-| LLM 调用 | model、延迟、prompt/completion tokens、重试次数 | openai_compat.chat_stream 流结束时 | v2.0 |
+| LLM 调用 | model、延迟、prompt/completion tokens、重试次数 | llm/chat_stream.py 的 chat_stream 流结束时 | v2.0 |
 | 回合(一次用户输入到 done) | session_id、耗时、步数、tool_call 次数/成败、错误 | runner.run_turn | v2.0 |
 
 人机交互(confirm / ask_user)埋点不变,仍在断点创建与 resume_turn 两处(v2.1 / v2.2)。
 
 LLM 重试策略(llm/chat_stream.py 层,自动):
-  - 触发条件:429(限流)/5xx(服务端错误)/超时;不重试:400(参数错)/401(鉴权错)/403(权限错)
-  - 指数退避:间隔 1s / 2s / 4s,最多 3 次
-  - 每次重试 obs.log_event("llm_retry", attempt=n, status=code),可观测
+  - 触发条件:429(限流)/5xx(服务端错误)/超时;不重试:400(参数错)/401(鉴权错)/403(权限错)——OpenAI SDK 默认行为
+  - 指数退避:SDK 默认 0.5s 起指数增长、8s 封顶(规划 1s/2s/4s 是同一思路,SDK 节奏不可配置);max_retries=3
+  - 每次重试 obs.log_event("llm_retry", attempt=n, status=code),可观测(v2.0 接入)
 
 token 计数:OpenAI 协议流式默认不回 usage,要带 stream_options={"include_usage": True},末尾 chunk 里取(DeepSeek 兼容)
 
 obs.py 同时暴露内存计数器(会话数、回合数、tool_call 数、错误数、LLM 累计 token、平均延迟),供聚合端点 GET /api/metrics 查询。后期可替换为 Prometheus/Grafana 监控面板([见后期迭代规划](plan-common.md))。
 
-v1 缺口(已在 v2.0 补上):chat_stream 的耗时/token 记录已接入 log_event(tools 参数 / delta yield / usage 拿取残局同步修完);遗留项 app/chat.py(非流式 + 自带 print、无任何引用)已于 v2.4 删除清理
+v1 缺口(当前未实现,计划在 v2.0 补上):chat_stream 的耗时/token 记录接入 log_event(tools 参数 / delta yield / usage 拿取残局同步修完);遗留项 app/chat.py(非流式 + 自带 print、无任何引用)计划于 v2.4 清理
 
 调试收益:ReAct 多步出问题时,structlog 标准输出直接 grep 每步耗时与成败;简历表述:"设计 LLM 应用全链路可观测性:结构化 JSON 日志 + 内存计数器聚合,量化 token 成本、回合延迟、工具调用成功率"
 
@@ -54,7 +54,7 @@ README.md:介绍、特性、架构图、三步快速开始、截图/GIF
 README 技术亮点 + 架构图:mermaid 架构图讲清 runner 传输无关 / ReAct 循环 / 存储分层(三端共用、PostgreSQL(pgvector)+ Alembic 迁移、可观测);亮点列表直击面试考点
 benchmark 数字:README 放指标表(Eval 成功率、平均 token 成本、平均延迟、RAG 检索精度),让效果可量化、一眼看懂
 demo GIF:README 顶部 10 秒 gif(整理文件夹完整流程),展示"会说也会做"
-docs/adr/:架构决策记录(ADR)——为什么放弃 WebSocket 改 HTTP + SSE(回合断点 + 新请求续跑,已写在 6.6,含选型错误复盘)、为什么 pgvector 而非 Chroma / sqlite-vec、为什么 runner 传输无关;面试官一眼看出"懂权衡、会做决策"
+架构决策记录(ADR)见各版本 plan 的实现记录——为什么放弃 WebSocket 改 HTTP + SSE(回合断点 + 新请求续跑,已写在 6.6 与 plan-v1 实现记录 09,含选型错误复盘)、为什么 pgvector 而非 Chroma / sqlite-vec、为什么 runner 传输无关;面试官一眼看出"懂权衡、会做决策"
 LICENSE(MIT):没有它等于"保留所有权利",别人不能合法用
 CONTRIBUTING.md:环境搭建、代码规范、提交流程
 CHANGELOG.md:按语义化版本记变更
@@ -71,7 +71,7 @@ clone → docker compose up -d(拉起 PostgreSQL,宿主机 5434)→ uv sync → 
 语义化版本(semver)+ CHANGELOG 同步
 v5 打包后:git tag + GitHub Release,附 Windows / macOS 安装包
 ### 6.6 ADR(架构决策记录)
-ADR 正文在 docs/adr/,plan 只留索引(避免两处维护):
+边界决策已融入各版本实现记录(plan-v1 实现记录 01–13)与本节表格,不另建独立 ADR 文件(避免两处维护):
 
 | ADR | 决策 | 状态 |
 | --- | --- | --- |
@@ -79,7 +79,7 @@ ADR 正文在 docs/adr/,plan 只留索引(避免两处维护):
 | 0002 | Web 端改用 HTTP + SSE,废止 WebSocket(含选型错误复盘) | 已接受,取代 0001 决策 1 |
 | 0003 | 客户端中断后保留已生成的部分,不回滚 | 已接受,修正 2.5 原「本段回滚」设计 |
 | 0004 | 人机交互采用混合方案（方案 C）+ 6 个边界决策 | 已接受（落地中：权限半边已实现，澄清半边 v2.2） |
-选型规则(由 ADR-0002 的教训沉淀):只有「服务端要推用户此刻没在等的消息」才需要长连接;方案里一出现「粘性会话 / 心跳 / 重连 / 多实例广播」,先回头查是不是把状态放错了地方。
+选型规则(由 WS→SSE 的教训沉淀):只有「服务端要推用户此刻没在等的消息」才需要长连接;方案里一出现「粘性会话 / 心跳 / 重连 / 多实例广播」,先回头查是不是把状态放错了地方。
 
 
 ## 六、API 统一响应格式(v1.1 起全程遵循)
@@ -88,27 +88,26 @@ ADR 正文在 docs/adr/,plan 只留索引(避免两处维护):
 ```json
 // 成功
 {
-    "code": 0,
+    "code": 200,
     "data": { "session_id": "abc123", ... },
     "message": "ok"
 }
 
 // 失败(FastAPI 异常处理器统一拦截,不用每个路由自己 try/except)
 {
-    "code": 4001,              // 业务错误码:4xxx 客户端错 / 5xxx 服务端错
+    "code": 400,               // 与 common/response.py 错误码常量对齐
     "data": null,
     "message": "还有待处理的确认,请先回答"
 }
 ```
 
-code 约定:
-  - 0:成功
-  - 4000:通用客户端错误(参数校验失败等)
-  - 4001:会话有待处理断点
-  - 4002:断点不匹配
-  - 5000:通用服务端错误
-  - 5001:LLM 调用失败(已重试过)
-  - 具体错误码随业务展开,集中在 app/api/errors.py 定义
+code 约定(以 common/response.py 为准):
+  - 200:成功(CODE_OK)
+  - 400:参数/校验错误(CODE_BAD_REQUEST)
+  - 404:资源不存在(CODE_NOT_FOUND)
+  - 500:内部错误(CODE_INTERNAL_ERROR)
+  - 502:LLM 调用失败(CODE_LLM_ERROR,已重试)
+  - 具体错误码随业务展开,集中在 common/response.py 定义
 
 FastAPI 层实现:app/main.py 加全局 exception handler,把 HTTPException / SQLAlchemyError / 自定义 AppError 转成统一格式;路由只 return 业务数据,包装在 handler 里做,不污染路由代码。
 

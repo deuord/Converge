@@ -3,9 +3,51 @@
 # 请求/响应格式,已成为事实标准:DeepSeek、mimo、通义、Kimi、Ollama、vLLM...
 # 几乎所有国内外模型都实现这套协议,所以换个 base_url + api_key 就能切换供应商,
 # 这就是"OpenAI 兼容"的含义——代码不用改,改的只是配置
+import asyncio
+
 from openai import AsyncOpenAI
 
 from config.setting import get_setting
+
+# ---------------- client 仓库:每个模型一个实例,建一次用到进程结束 ----------------
+# AsyncOpenAI 内部包着 httpx.AsyncClient = 一层连接池,复用 = TCP/TLS 握手只做一次。
+# 以前"每次调用现场新建、用完 close":并发一起来每个请求都重新 DNS/TCP/TLS 握手,
+# 连接一个都用不上;现在改为模块级缓存,创建一次、全程复用,统一在 main.py
+# lifespan 的 shutdown 里回收。
+# 为什么按模型别名各建一个:每个模型 base_url/api_key 不同(一家店一条专线),
+# 一个 client 只认一套地址和 key,不能全局共用一个。
+_clients: dict[str, tuple[asyncio.AbstractEventLoop, AsyncOpenAI]] = {}
+
+
+def _get_client(mcfg) -> AsyncOpenAI:
+    """按 models.yaml 的模型配置取 client;没有 / 所在 event loop 已换才新建。
+
+    event loop("打工人")维度:uvicorn 单进程单 loop,生产上永远同一个,缓存直接复用。
+    测试/脚本里反复 asyncio.run() 会换 loop,旧 loop 里建的 client 再拿去用会报
+    "Event loop is closed"——发现 loop 变了就丢弃重建(LangChain 踩过的坑)。
+    """
+
+    loop = asyncio.get_running_loop()
+    entry = _clients.get(mcfg.name)
+    if entry is not None and entry[0] is loop:
+        return entry[1]  # 同一 loop 里建过 → 直接复用
+    # 首次创建;或 loop 已换(旧 client 绑在已关闭的旧 loop 上,无法安全 close,直接弃用)
+    client = AsyncOpenAI(
+        api_key=mcfg.api_key,
+        base_url=mcfg.base_url,
+        max_retries=3,  # 429/5xx/连接错退避重试 3 次;400/401/403 天然不重试(SDK 默认,plan §1.2)
+        timeout=120.0,  # 首字节/字节间隔超时,防上游假死把请求挂住(与注释一致)
+    )
+    _clients[mcfg.name] = (loop, client)
+    return client
+
+
+async def close_clients() -> None:
+    """关停所有缓存客户端(由 main.py lifespan shutdown 在进程退出前调用)"""
+
+    for _, client in _clients.values():
+        await client.close()
+    _clients.clear()
 
 
 async def chat_stream(messages, model=None, tools=None):
@@ -15,20 +57,11 @@ async def chat_stream(messages, model=None, tools=None):
     tools: OpenAI function 定义列表,传给 API 让模型能发起 tool_calls(v2.3 用)
     """
 
-    # ---------------- client:一个 HTTP 客户端实例,管连接的所有"外设" ----------------
-    # AsyncOpenAI 内部包着 httpx.AsyncClient,常用参数:
-    #   api_key:    鉴权头 Authorization: Bearer <key>,所有兼容供应商都认这套
-    #   base_url:   服务器地址,默认 https://api.openai.com/v1;换供应商主要就换它
-    #   timeout:    单次请求超时(秒),默认 600s。流式下"收到首字节前"和"字节间隔"
-    #               都受它管,模型思考太久没吐字会抛 APITimeoutError
-    #   max_retries: 429/5xx/网络错自动重试次数,默认 2 次(指数退避)。流已经开始
-    #               吐字后不会重试——半截重放会导致内容重复
-    # 每次调用新建 client 是最简单的写法;生产上常见做法是模块级复用一个 client,
-    # 复用底层连接池(TCP/TLS 握手只做一次),这是后续可做的小优化
+    # ---------------- client:从模块级缓存取,不再每次新建 ----------------
+    # 创建细节(api_key/base_url/max_retries/timeout)在模块顶部 _get_client,
+    # 这里只负责"按模型别名取现成的";连接池复用 → TCP/TLS 握手只做一次
     mcfg = get_setting().get_model(model)
-    # 重试/超时显式化(plan §1.2):429/5xx/连接错指数退避重试 3 次,400/401/403 等
-    # 4xx 不重试(重试也没用);超时 120s,防上游假死把请求挂住
-    client = AsyncOpenAI(api_key=mcfg.api_key, base_url=mcfg.base_url, max_retries=3)
+    client = _get_client(mcfg)
 
     # ---------------- create:对应 POST /v1/chat/completions 的请求体 ----------------
     # 常用参数(v1.0 用到的 + 之后会用到的,都在这认识一遍):
@@ -83,9 +116,8 @@ async def chat_stream(messages, model=None, tools=None):
     # ---------------- 收尾:顺序不能反 ----------------
     # finally 而不是正常结束才关:调用方中途 break(用户取消/断连)时,
     # 生成器被关闭也会走到这,否则连接泄漏
-    # 先关 SSE 流再关客户端:反过来会先拆掉底层连接,残留的字节流迭代器
-    # 被 GC 强杀时报 PoolByteStream 的错
+    # 只关 SSE 流不关 client:client 在模块级缓存里要复用(见模块顶部说明),
+    # 进程退出时由 main.py lifespan shutdown 统一回收,不能每次用完就 close
     finally:
         if stream is not None:
             await stream.close()
-        await client.close()
