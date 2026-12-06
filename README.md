@@ -40,20 +40,31 @@ docker compose up -d
 
 ### 4. 建表 / 迁移
 
+迁移统一走 `migrate.py`（**Windows / macOS / Linux 命令一致，不需要装 make**）：
+
 ```bash
-make upgrade          # alembic upgrade head
-make current          # 查看当前版本
+uv run python migrate.py upgrade   # 升级到最新（= alembic upgrade head）
+uv run python migrate.py current   # 查看当前版本
 ```
 
 改了 `store/model.py` 后生成增量迁移：
 
 ```bash
-make rev m="加字段说明"   # 生成迁移脚本（只生成，不改库）
-make sql                   # 预览将执行的 SQL，不落库
-make upgrade               # 真正应用
+uv run python migrate.py rev -m "加字段说明"   # 生成迁移脚本（只生成，不改库）
+uv run python migrate.py sql                   # 预览将执行的 SQL，不落库
+uv run python migrate.py upgrade               # 真正应用
 ```
 
-完整命令见 `make help`。迁移脚本是模型 diff 的产物；`alembic` 不会自动生成 PostgreSQL 的 IDENTITY 等特性，这类要在生成后人工核对。
+回退：
+
+```bash
+uv run python migrate.py down                  # 回退一步
+uv run python migrate.py down 298c58e5732d     # 回退到指定版本
+```
+
+完整命令见 `uv run python migrate.py --help`。迁移脚本是模型 diff 的产物；`alembic` 不会自动生成 PostgreSQL 的 IDENTITY 等特性，这类要在生成后人工核对。
+
+> `Makefile` 仍保留，但只是薄壳——每个 target 转调 `migrate.py`，供习惯 `make upgrade` 的 macOS/Linux 环境使用。**Windows 不需要安装 make**，直接用上面 `uv run python migrate.py` 即可。
 
 ### 5. 启动服务
 
