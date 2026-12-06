@@ -3,6 +3,7 @@ from __future__ import annotations
 import builtins
 import uuid
 from datetime import UTC, datetime
+from typing import overload
 
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session as DbSession
@@ -82,7 +83,7 @@ class SessionStore:
 
     def append_message(
         self,
-        model:str,
+        model: str | None,
         session_id: str,
         role: str,
         content: str | None = None,
@@ -126,6 +127,16 @@ class SessionStore:
         self.db.add(row)
         self.db.flush()
         return row
+
+    @overload
+    def list_messages(
+        self, session_id: str, q: None = None, *filters
+    ) -> builtins.list[Message]: ...
+
+    @overload
+    def list_messages(
+        self, session_id: str, q: PageQuery, *filters
+    ) -> tuple[builtins.list[Message], int]: ...
 
     def list_messages(
         self, session_id: str, q: PageQuery | None = None, *filters

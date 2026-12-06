@@ -50,16 +50,31 @@ async def _stream(req: ChatRequest, db: Session):
 
         yield sse({"type": "session", "session_id": row.session_id})
         # 大模型首 token 前可能静默数十秒,代理/客户端会掐断空闲连接;用 SSE 注释帧 : ping 保活(前端 parser 忽略)。
+        #
+        # 为什么不用 asyncio.wait_for(anext, timeout=15):wait_for 超时会把传入的 awaitable
+        # **取消掉**,而这里被取消的是"跑在 run_turn 生成器里的一个 __anext__"——生成器内部
+        # 一旦收到 CancelledError 就直接结束,整条流静默断掉(实测:模型思考超过 15 秒,
+        # 流就死了,用户只看到一句"回复已中断")。
+        # 正确做法是把 __anext__ 包成 Task,用 asyncio.wait 等它:超时只是"这次没等到",
+        # 不取消 Task,Task 继续在后台跑,下一轮再等它。等价于 to_thread + 超时轮询的语义。
         events = run_turn(db, session, req.content, model=req.model).__aiter__()
-        while True:
-            try:
-                ev = await asyncio.wait_for(events.__anext__(), timeout=15)
-            except StopAsyncIteration:
-                break
-            except TimeoutError:
-                yield ": ping\n\n"
-                continue
-            yield sse(ev.model_dump())
+        nxt: asyncio.Future = asyncio.ensure_future(events.__anext__())
+        try:
+            while True:
+                done, _ = await asyncio.wait({nxt}, timeout=15)
+                if not done:  # 15 秒没有新事件:发心跳,Task 不取消、继续等
+                    yield ": ping\n\n"
+                    continue
+                try:
+                    ev = nxt.result()
+                except StopAsyncIteration:
+                    break
+                yield sse(ev.model_dump())
+                nxt = asyncio.ensure_future(events.__anext__())
+        finally:
+            # 客户端断连/上层异常:把还挂着的 __anext__ 取消掉,别让后台任务泄漏
+            if not nxt.done():
+                nxt.cancel()
     except Exception as e:
         # 兜底:流已经开始,HTTP 状态码发不出去,DB 层/意外异常不转成裸断的流,
         # 统一补 error 帧(带 code);runner 已把 LLM 异常转 error 帧,能漏到这里的都是

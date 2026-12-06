@@ -29,6 +29,7 @@ class Setting(BaseSettings):
     log_level: str = "INFO"  # DEBUG / INFO / WARNING / ERROR
     # env 里的值(如 AGENT_MAX_STEPS)可覆写字段;extra="ignore" 忽略无关环境变量
     model_config = SettingsConfigDict(extra="ignore")
+    agent_max_steps: int = 6
 
     def get_model(self,name:str | None = None) -> ModelConfig:
         """按名字取模型;不传取默认。chat_stream 从这里拿 base_url/api_key"""
