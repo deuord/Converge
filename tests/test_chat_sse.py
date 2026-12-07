@@ -3,6 +3,7 @@
 import json
 from types import SimpleNamespace
 
+from llm.chat_stream import LLMError
 from store.session_store import SessionStore
 
 
@@ -109,11 +110,23 @@ def test_first_turn_sets_title(client, monkeypatch, db):
 
 
 def test_llm_failure_error_frame_has_502(client, monkeypatch):
-    monkeypatch.setattr("service.chat.chat_stream", _fake_stream_raising(RuntimeError("上游挂了")))
+    """上游 LLM 故障 → 502 + 安全话术;原始异常文本(可能带 key)绝不回灌前端"""
+    monkeypatch.setattr("service.chat.chat_stream", _fake_stream_raising(LLMError("sk-secret-不应外泄")))
     frames = _frames(client.post("/api/v1/chat", json={"content": "hi"}))
     assert [f["type"] for f in frames] == ["session", "error"]
     assert frames[1]["code"] == 502
-    assert "上游挂了" in frames[1]["message"]
+    assert "sk-secret" not in frames[1]["message"]  # 不泄漏内部文本
+    assert frames[1]["message"] == "大模型调用失败,请稍后重试"
+
+
+def test_internal_failure_error_frame_has_500(client, monkeypatch):
+    """非 LLM 的内部异常 → 500 + 兜底话术,同样不外泄 str(e)"""
+    monkeypatch.setattr("service.chat.chat_stream", _fake_stream_raising(RuntimeError("db password=xxx")))
+    frames = _frames(client.post("/api/v1/chat", json={"content": "hi"}))
+    assert [f["type"] for f in frames] == ["session", "error"]
+    assert frames[1]["code"] == 500
+    assert "db password" not in frames[1]["message"]
+    assert frames[1]["message"] == "服务器内部错误"
 
 
 def test_truncated_reply_stops_immediately(client, monkeypatch, db):
@@ -135,6 +148,8 @@ def test_truncated_reply_stops_immediately(client, monkeypatch, db):
 
     assert len(calls) == 1, "截断后不应继续调 LLM"
     assert [f["type"] for f in frames] == ["session", "chunk", "error"]
+    # 截断是"任务没跑完"(422),不是 LLM 故障(502),也不是内部错误(500)
+    assert frames[-1]["code"] == 422
     assert "截断" in frames[-1]["message"]
 
     # 半截正文也要落库,且明确标注被截断
@@ -143,3 +158,30 @@ def test_truncated_reply_stops_immediately(client, monkeypatch, db):
     assert msgs[-1].role == "assistant"
     assert "半截话" in msgs[-1].content
     assert "截断" in msgs[-1].content
+
+
+def test_truncated_with_half_json_tool_call_is_422_not_502(client, monkeypatch):
+    """回归 bug:截断时模型常正输出到 tool_call 的半截 arguments JSON。
+
+    原来 parse_tool_calls 在 truncated 判断之前 → 半截 JSON 抛 JSONDecodeError
+    → 被外层吞成 502 + 裸文本,用户既看不到"截断"提示、半截正文也没标注。
+    修法:先判 truncated 再 parse。本测试喂一个 finish_reason=length 且带半截
+    tool_call 的流,断言拿到的是 422 "截断"帧,而不是 500/502。
+    """
+    from types import SimpleNamespace
+
+    fn = SimpleNamespace(name="read_file", arguments='{"path": "半截')
+
+    async def fake(messages, model=None, tools=None):
+        yield SimpleNamespace(
+            content="先说一半",
+            tool_calls=[SimpleNamespace(index=0, id="call_half", function=fn)],
+        ), "length"  # 流末:截断 + 半截 JSON 同时在
+
+    monkeypatch.setattr("service.chat.chat_stream", fake)
+    frames = _frames(client.post("/api/v1/chat", json={"content": "读文件"}))
+    assert [f["type"] for f in frames] == ["session", "chunk", "error"]
+    assert frames[-1]["code"] == 422
+    assert "截断" in frames[-1]["message"]
+    # 关键:不能是半截 JSON 泄漏出来的 JSONDecodeError 裸文本 / 500
+    assert "JSONDecode" not in frames[-1]["message"]

@@ -39,8 +39,12 @@ class Setting(BaseSettings):
     # read_file 的大小上限(字节):超限直接拒绝,不让模型把 2GB 日志读进内存和上下文
     max_read_bytes: int = 2 * 1024 * 1024
     # CORS 白名单:本项目工具能读写文件,放开任意来源等于让任何网页都能借用户浏览器
-    # 驱动你的 agent。env 里用逗号分隔覆写,如 CORS_ORIGINS="http://a.com,http://b.com"
+    # 驱动你的 agent。pydantic-settings 对 list 类型按 JSON 解析(不是逗号分隔!),
+    # env 覆写必须写 JSON 数组:CORS_ORIGINS='["http://a.com","http://b.com"]'
     cors_origins: list[str] = ["http://localhost:5173", "http://127.0.0.1:5173"]
+    # 工具沙箱内的敏感文件黑名单:即使路径在 workspace_root 内,.env(真实 API key)、
+    # .git(版本库)也不许工具读写。默认这些,可用 SENSITIVE_PATTERNS 覆写(JSON 数组)。
+    sensitive_patterns: list[str] = [".env", ".git/", "config/models.yaml", ".ssh/"]
 
     def get_model(self,name:str | None = None) -> ModelConfig:
         """按名字取模型;不传取默认。chat_stream 从这里拿 base_url/api_key"""

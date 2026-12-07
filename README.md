@@ -118,7 +118,7 @@ llm/       chat_stream.py：OpenAI 兼容协议流式调用
 service/   业务层：chat.py（runner / run_turn）、session.py、runtime.py（会话状态袋 + 锁）
 router/    HTTP 层：注册 + handler + SSE 编排，schema.py / sse.py
 migrations/ Alembic 迁移脚本
-tests/     pytest 用例（38 个）
+tests/     pytest 用例
 docs/      plan.md：设计与路线图
 main.py    FastAPI 入口：装配日志 / 异常处理 / 请求日志 / 路由
 ```

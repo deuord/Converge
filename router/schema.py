@@ -6,14 +6,16 @@ import builtins
 from datetime import datetime
 from typing import Any
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 
 
 class ChatRequest(BaseModel):
-    content: str
+    # 长度上限:裸 str 能让单个 POST 塞 10MB 进 message 表并整段喂 LLM(内存/费用放大)
+    content: str = Field(min_length=1, max_length=100_000)
     # None = 服务端新建会话,session_id 随第一条 SSE 帧(session 事件)推回
-    session_id: str | None = None
-    model: str | None = None  # models.yaml 里的别名,None 用默认
+    # session_id 是 store 生成的 24 位 hex,限长防超长串打到 DB 查询
+    session_id: str | None = Field(default=None, max_length=64)
+    model: str | None = Field(default=None, max_length=64)  # models.yaml 里的别名,None 用默认
 
 
 class SessionOut(BaseModel):

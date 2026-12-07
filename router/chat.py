@@ -1,6 +1,7 @@
 # router/chat.py — HTTP + SSE:收消息 → 调 service 层 → 事件转 SSE 推回
 # 本层只做协议转换,不写业务:业务都在 service/chat.py
 import asyncio
+from contextlib import aclosing
 from typing import Annotated
 
 import structlog
@@ -62,24 +63,28 @@ async def _stream(req: ChatRequest, db: Session):
         # 流就死了,用户只看到一句"回复已中断")。
         # 正确做法是把 __anext__ 包成 Task,用 asyncio.wait 等它:超时只是"这次没等到",
         # 不取消 Task,Task 继续在后台跑,下一轮再等它。等价于 to_thread + 超时轮询的语义。
-        events = run_turn(db, session, req.content, model=req.model).__aiter__()
-        nxt: asyncio.Future = asyncio.ensure_future(events.__anext__())
-        try:
-            while True:
-                done, _ = await asyncio.wait({nxt}, timeout=15)
-                if not done:  # 15 秒没有新事件:发心跳,Task 不取消、继续等
-                    yield ": ping\n\n"
-                    continue
-                try:
-                    ev = nxt.result()
-                except StopAsyncIteration:
-                    break
-                yield sse(ev.model_dump())
-                nxt = asyncio.ensure_future(events.__anext__())
-        finally:
-            # 客户端断连/上层异常:把还挂着的 __anext__ 取消掉,别让后台任务泄漏
-            if not nxt.done():
-                nxt.cancel()
+        # aclosing 必须显式关:async for 在 break/异常/断连时都不会自动关子生成器,
+        # 那样 run_turn 的 finally(保半截正文 + 补 tool 占位)压根不会执行,
+        # 只剩 GC 兜底=不确定(plan-v2.md §2.5/2.7)。
+        async with aclosing(run_turn(db, session, req.content, model=req.model)) as gen:
+            events = gen.__aiter__()
+            nxt: asyncio.Future = asyncio.ensure_future(events.__anext__())
+            try:
+                while True:
+                    done, _ = await asyncio.wait({nxt}, timeout=15)
+                    if not done:  # 15 秒没有新事件:发心跳,Task 不取消、继续等
+                        yield ": ping\n\n"
+                        continue
+                    try:
+                        ev = nxt.result()
+                    except StopAsyncIteration:
+                        break
+                    yield sse(ev.model_dump())
+                    nxt = asyncio.ensure_future(events.__anext__())
+            finally:
+                # 客户端断连/上层异常:把还挂着的 __anext__ 取消掉,别让后台任务泄漏
+                if not nxt.done():
+                    nxt.cancel()
     except Exception as e:
         # 兜底:流已经开始,HTTP 状态码发不出去,DB 层/意外异常不转成裸断的流,
         # 统一补 error 帧(带 code);runner 已把 LLM 异常转 error 帧,能漏到这里的都是

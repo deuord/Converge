@@ -13,12 +13,15 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
+from config.setting import get_setting
+
 logger = structlog.get_logger(__name__)
 
 # ---------------- 错误码:新增从对应段往下取,别跨段乱编 ----------------
 CODE_OK = 200  # 成功
 CODE_BAD_REQUEST = 400  # 参数/请求体错误
 CODE_NOT_FOUND = 404  # 资源不存在(会话不存在/已删除等)
+CODE_AGENT_INCOMPLETE = 422  # agent 未完成(截断/步数耗尽):不是 LLM 故障,是任务没跑完
 CODE_INTERNAL_ERROR = 500  # 服务端内部错误(兜底,不外泄细节)
 CODE_LLM_ERROR = 502  # LLM 调用失败(网络/限流/上游错误)
 
@@ -53,6 +56,22 @@ def _envelope(status_code: int, code: int, message: str) -> JSONResponse:
     return JSONResponse(status_code=status_code, content=fail(code, message))
 
 
+def _envelope_with_cors(request: Request, status_code: int, code: int, message: str) -> JSONResponse:
+    """500 兜底专用:手工补 CORS 响应头。
+
+    为什么必须手工补:CORSMiddleware 是用户中间件,而 Exception handler 装在
+    ServerErrorMiddleware(在所有用户中间件**外层**),所以它生成的响应不经过
+    CORS 中间件——浏览器会拿到 opaque error,读不到 {"code":500,...}。
+    只对白名单内的 Origin 回显,策略与 main.py 的 CORSMiddleware 一致。
+    """
+    resp = _envelope(status_code, code, message)
+    origin = request.headers.get("origin")
+    if origin and origin in get_setting().cors_origins:
+        resp.headers["Access-Control-Allow-Origin"] = origin
+        resp.headers["Vary"] = "Origin"
+    return resp
+
+
 def register_exception_handlers(app: FastAPI):
     """全局异常处理器:所有 JSON 接口的错误出口都走 envelope,内部细节只进日志不外泄"""
 
@@ -82,4 +101,4 @@ def register_exception_handlers(app: FastAPI):
             error=str(exc),
             exc_info=(type(exc), exc, exc.__traceback__),
         )
-        return _envelope(CODE_INTERNAL_ERROR, CODE_INTERNAL_ERROR, _MSG_INTERNAL)
+        return _envelope_with_cors(request, CODE_INTERNAL_ERROR, CODE_INTERNAL_ERROR, _MSG_INTERNAL)

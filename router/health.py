@@ -1,4 +1,4 @@
-# api/routes_health.py — 健康检查:LLM 配置可用性(见 plan §1.7 v1.1)
+# router/health.py — 健康检查:LLM 配置可用性(见 plan §1.7 v1.1)
 from fastapi import APIRouter
 
 from common.response import ok

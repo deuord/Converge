@@ -7,7 +7,7 @@ import structlog
 
 
 def setup_logging(level: str = "INFO"):
-    """初始化日志:一行一条 JSON 输出到 stdout,启动时调一次(main.lifespan)"""
+    """初始化日志:一行一条 JSON 输出到 stdout,启动时调一次(main 模块加载时)"""
     log_level = getattr(logging, level.upper(), logging.INFO)
     # 标准 logging 兜底:uvicorn/sqlalchemy 等第三方库的日志也统一级别输出
     logging.basicConfig(level=log_level, format="%(message)s", stream=sys.stdout, force=True)

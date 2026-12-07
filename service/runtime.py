@@ -22,7 +22,7 @@ class RuntimeSession:
     """
 
     def __init__(self, session_id: str):
-        # 只引用已存在的会话 id(生成 id 是 SessionStore.create_session 的活)
+        # 只引用已存在的会话 id(生成 id 是 SessionStore.create 的活)
         self.session_id = session_id
         self.messages: list[dict] = []
         self.pending: dict | None = None

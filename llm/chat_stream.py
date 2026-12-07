@@ -5,9 +5,20 @@
 # 这就是"OpenAI 兼容"的含义——代码不用改,改的只是配置
 import asyncio
 
+import structlog
 from openai import AsyncOpenAI
 
 from config.setting import get_setting
+
+logger = structlog.get_logger(__name__)
+
+
+class LLMError(Exception):
+    """上游 LLM 调用失败(网络/限流/上游 5xx)。
+
+    对外只暴露安全话术,原始异常文本只进日志——上游错误里可能带 api_key、
+    请求体片段,原样回灌 SSE 会泄漏。runner 据此码转 502,其余异常转 500。
+    """
 
 # ---------------- client 仓库:每个模型一个实例,建一次用到进程结束 ----------------
 # AsyncOpenAI 内部包着 httpx.AsyncClient = 一层连接池,复用 = TCP/TLS 握手只做一次。
@@ -86,8 +97,7 @@ async def chat_stream(messages, model=None, tools=None):
     # 注意各兼容供应商支持度不一:参数发了对方不认识会被忽略或报错,
     # 所以 v1.0 只发协议最通用的几个,别家的私有参数(如 mimo 的 thinking)
     # 不写死在这里,将来要开就进 models.yaml 按模型配置
-    # 流式 create 要 await,返回 AsyncStream;异常时 stream 未赋值,finally 需要 None 兜底
-    stream = None
+    # 流式 create 要 await,返回 AsyncStream;异常时 stream 未赋值
     try:
         stream = await client.chat.completions.create(
             model=mcfg.model,  # 发给 API 的是模型全名,不是入参别名
@@ -99,30 +109,41 @@ async def chat_stream(messages, model=None, tools=None):
             # 不配就用上游默认(此时 finish_reason 基本不会是 length,截断检测不触发)
             max_tokens=mcfg.max_tokens,
         )
+    except Exception as e:
+        # 上游网络/限流/5xx:原始异常文本可能带 api_key/请求体,只进日志不外泄
+        logger.error("llm_create_failed", model=mcfg.name, error=str(e))
+        raise LLMError("大模型调用失败") from e
 
-        # ---------------- 读流:AsyncStream 像异步版的文件对象 ----------------
-        # async for 每轮拿到一个 chunk(= 服务端一条 "data: {...}" 的 SSE 帧),
-        # 结构:chunk.choices[0].delta —— 只有"增量",不是全文!
-        #   delta.content:    文本增量,如 "你"、"好"。正常回复时有值
-        #   delta.tool_calls: 工具调用增量(v2.3 用)。模型决定调工具时 content
-        #                    为空,tool_calls 里有 name/arguments
-        #   delta.reasoning_content: 思考模型(DeepSeek-R1 等)的推理过程增量
-        # 流末尾服务端会发一个 finish_reason 标记(stop/tool_calls/length),
-        # runner 靠它判断"正常结束还是被截断"。把它和 delta 绑成元组透传:
-        # 只有最后一个 chunk 上 finish_reason 非空,其余都是 None,消费方照常用
+    # ---------------- 读流:AsyncStream 像异步版的文件对象 ----------------
+    # async for 每轮拿到一个 chunk(= 服务端一条 "data: {...}" 的 SSE 帧),
+    # 结构:chunk.choices[0].delta —— 只有"增量",不是全文!
+    #   delta.content:    文本增量,如 "你"、"好"。正常回复时有值
+    #   delta.tool_calls: 工具调用增量(v2.3 用)。模型决定调工具时 content
+    #                    为空,tool_calls 里有 name/arguments
+    #   delta.reasoning_content: 思考模型(DeepSeek-R1 等)的推理过程增量
+    # 流末尾服务端会发一个 finish_reason 标记(stop/tool_calls/length),
+    # runner 靠它判断"正常结束还是被截断"。把它和 delta 绑成元组透传:
+    # 只有最后一个 chunk 上 finish_reason 非空,其余都是 None,消费方照常用
+    #
+    # 收尾顺序不能反:finally 而不是正常结束才关——调用方中途 break(用户取消/断连)
+    # 时生成器被关闭也会走到这,否则连接泄漏。只关 SSE 流不关 client(client 在
+    # 模块级缓存复用,进程退出时由 main.py lifespan shutdown 统一回收)。
+    try:
         async for chunk in stream:
-            if (
-                not chunk.choices
-            ):  # usage 在末尾空 choices 的 chunk 上,v1.0 不统计 token,跳过
+            if not chunk.choices:
+                # 末尾空 choices 的 chunk 带 usage(include_usage=True 才有)。
+                # 之前直接 continue 丢掉了——token 用量是计费/观测的关键数据,
+                # 这里至少记进日志,将来接 metrics(plan §1.6)也有出口。
+                if getattr(chunk, "usage", None) is not None:
+                    logger.info(
+                        "llm_usage",
+                        model=mcfg.name,
+                        prompt_tokens=chunk.usage.prompt_tokens,
+                        completion_tokens=chunk.usage.completion_tokens,
+                        total_tokens=chunk.usage.total_tokens,
+                    )
                 continue
             choice = chunk.choices[0]
             yield choice.delta, choice.finish_reason
-
-    # ---------------- 收尾:顺序不能反 ----------------
-    # finally 而不是正常结束才关:调用方中途 break(用户取消/断连)时,
-    # 生成器被关闭也会走到这,否则连接泄漏
-    # 只关 SSE 流不关 client:client 在模块级缓存里要复用(见模块顶部说明),
-    # 进程退出时由 main.py lifespan shutdown 统一回收,不能每次用完就 close
     finally:
-        if stream is not None:
-            await stream.close()
+        await stream.close()

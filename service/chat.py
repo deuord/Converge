@@ -5,9 +5,9 @@ import structlog
 from sqlalchemy.orm import Session as DbSession
 
 from common.event import ChunkEvent, DoneEvent, ErrorEvent, Event, ToolCallEvent
-from common.response import CODE_LLM_ERROR
+from common.response import CODE_AGENT_INCOMPLETE, CODE_INTERNAL_ERROR, CODE_LLM_ERROR
 from config.setting import get_setting
-from llm.chat_stream import chat_stream
+from llm.chat_stream import LLMError, chat_stream
 from service.runtime import RuntimeSession
 from store.session_store import SessionStore
 from tool import calls
@@ -54,7 +54,7 @@ async def run_turn(db:DbSession,session:RuntimeSession,user_text:str,model:str |
 
     db:      SQLAlchemy 会话(来自 get_db / SessionLocal);store 只 flush,commit 由本函数负责
     session: 进程内存的运行时会话(lock / messages 快照在这,见 service/runtime.py)
-    model:   models.yaml 里的模型别名,None 用默认模型(会话级切换见 plan §2.2)
+    model:   models.yaml 里的模型别名,None 用默认模型(每次请求自带,见 ChatRequest.model)
     """
     # MAX_STEPS 兜底:防止模型互相调工具无限循环,到顶强制收尾
     max_steps = get_setting().agent_max_steps
@@ -86,6 +86,10 @@ async def run_turn(db:DbSession,session:RuntimeSession,user_text:str,model:str |
         #    每条路都要给前端一个显式终态帧,不能让流默默断掉
         content = ""
         turn_status = "max_steps"  # 默认按"未完成"处理,下面走到哪是哪
+        # 已落库 assistant(tool_calls) 但还没配对 tool 结果的 call id。
+        # 断流(GeneratorExit)/异常时 finally 要给它们补占位,否则下次请求
+        # 上下文里 assistant 带 tool_calls 却没有对应 tool 消息 → 上游直接 400。
+        unpaired: list[str] = []
         try:
             for step in range(1, max_steps + 1):
                 # 一轮 LLM:收正文 + 按 index 攒 tool_calls 分片。
@@ -106,14 +110,19 @@ async def run_turn(db:DbSession,session:RuntimeSession,user_text:str,model:str |
                     if finish_reason == "length":
                         truncated = True  # 输出被 max_tokens 截断,不算正常完成
 
-                # 流末才 json.loads,拿到完整的扁平 calls
-                calls_list = calls.parse_tool_calls(buf)
                 if truncated:
                     # 输出被 max_tokens 截断:本轮没有完整结论,不能再往下走。
-                    # 必须在这里显式收尾并 break——否则会带着空的 tool_calls 继续空转,
-                    # 白烧满 max_steps 次 LLM 调用,用户还只看到"步数用尽"
+                    # 必须**在 parse 之前** break——被截断时模型常常正输出到 tool_call
+                    # 的 arguments JSON 中间('{"path": "abc'),此时 parse_tool_calls 会
+                    # 抛 JSONDecodeError,被外层 except 吞成 502 裸文本,用户看不到"截断"
+                    # 提示、半截正文也标成"已中断"。先判截断、再解析,顺序不能反。
+                    # 另外此时 assistant(tool_calls) 还没落库(在 parse 之后),直接 break
+                    # 不会留下残缺的 tool 调用历史。
                     turn_status = "truncated"
                     break
+
+                # 流末才 json.loads,拿到完整的扁平 calls
+                calls_list = calls.parse_tool_calls(buf)
                 if not calls_list:
                     turn_status = "done"  # 模型给了纯文本回复,循环结束
                     break
@@ -135,6 +144,10 @@ async def run_turn(db:DbSession,session:RuntimeSession,user_text:str,model:str |
                 # 立即提交:后面任何工具炸了,模型的调用意图也已经落库,
                 # 不会跟着工具的失败一起被 rollback 掉
                 db.commit()
+
+                # 本步所有 call 先记为"待配对";每执行完一个就移除,
+                # 断流/异常时剩下的由 finally 补占位(plan-v2.md §2.5/2.7)
+                unpaired = [c["id"] for c in calls_list]
 
                 # 逐个执行工具 + 回灌 tool 消息(id 必须和 call 一一对应,否则 400)
                 # 工具执行失败是**业务结果**,不是异常流程:就地包装成错误文本回灌,
@@ -174,6 +187,7 @@ async def run_turn(db:DbSession,session:RuntimeSession,user_text:str,model:str |
                     )
                     # 每条 tool 消息单独提交:一条工具失败不会连累已成功的那些
                     db.commit()
+                    unpaired.remove(c["id"])  # 已配对,不再需要占位
                     yield ToolCallEvent(
                         step=step,
                         name=c["name"],
@@ -185,7 +199,8 @@ async def run_turn(db:DbSession,session:RuntimeSession,user_text:str,model:str |
             # 异常发生时事务可能已 abort,先 rollback 让 Session 恢复可用,
             # 否则后续任何 SQL 都会报 InFailedSqlTransaction
             db.rollback()
-            # LLM/工具任意一步炸了统一转 error 事件;不回滚,半截留历史里由用户决定
+            # 原始异常文本可能带 api_key/请求体片段,只进日志、绝不回灌 SSE。
+            # 上游 LLM 故障给 502 + 安全话术,其余内部错误给 500 + 兜底话术。
             logger.error(
                 "react_turn_failed",
                 session_id=session.session_id,
@@ -193,8 +208,29 @@ async def run_turn(db:DbSession,session:RuntimeSession,user_text:str,model:str |
                 error=str(e),
                 exc_info=(type(e), e, e.__traceback__),
             )
-            yield ErrorEvent(code=CODE_LLM_ERROR, message=str(e))
+            if isinstance(e, LLMError):
+                yield ErrorEvent(code=CODE_LLM_ERROR, message="大模型调用失败,请稍后重试")
+            else:
+                yield ErrorEvent(code=CODE_INTERNAL_ERROR, message="服务器内部错误")
         finally:
+            # GeneratorExit(前端断流/aclose)不走 except Exception,所以未配对 call
+            # 的占位补在这里:否则历史里 assistant(tool_calls) 没有配对 tool 消息,
+            # 下次请求重建上下文时上游直接 400(plan-v2.md §2.5/2.7 一致性兜底)。
+            # 注意:GeneratorExit 是正常关闭信号,不要捕获它。
+            for cid in unpaired:
+                try:
+                    store.append_message(
+                        model, session.session_id, role="tool",
+                        content="（中断，未执行）", tool_call_id=cid,
+                    )
+                    db.commit()
+                except Exception as placeholder_err:  # noqa: BLE001
+                    logger.error("tool_placeholder_failed", tool_call_id=cid, error=str(placeholder_err))
+                    try:
+                        db.rollback()
+                    except Exception as rb_err:  # noqa: BLE001
+                        logger.error("placeholder_rollback_failed", error=str(rb_err))
+
             # 正常结束/截断/报错/步数耗尽四条路都要落已生成的正文(plan §2.5)。
             # 这一步同样可能失败(事务已 abort / 连接断),必须自己兜底,
             # 否则异常会从 finally 裸奔出去 — except 已结束,没有任何地方能接
@@ -231,11 +267,11 @@ async def run_turn(db:DbSession,session:RuntimeSession,user_text:str,model:str |
             yield DoneEvent()
         elif turn_status == "truncated":
             yield ErrorEvent(
-                code=CODE_LLM_ERROR,
+                code=CODE_AGENT_INCOMPLETE,
                 message="回复被 max_tokens 截断,内容可能不完整,请换个说法或加大模型的 max_tokens 再试",
             )
         elif turn_status == "max_steps":
             yield ErrorEvent(
-                code=CODE_LLM_ERROR,
+                code=CODE_AGENT_INCOMPLETE,
                 message=f"已达到最大对话步数({max_steps}步),任务未完成,请换个说法再试",
             )

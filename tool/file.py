@@ -25,6 +25,14 @@ def _safe_path(path: str) -> Path:
     target = (raw if raw.is_absolute() else root / raw).resolve()
     if not target.is_relative_to(root):
         raise ValueError(f"路径越界:{path} 不在 workspace 根 {root} 之内,拒绝访问")
+    # 敏感文件二次拦截:即使路径在根内,.env(真实 API key)、.git/、config/models.yaml
+    # 也不许碰。否则提示词注入一句 read_file(".env") 就把密钥塞进 LLM 上下文和 SSE 帧。
+    # 按"相对根的路径"匹配,避免误伤名字里恰好含 .env 的普通文件。
+    rel = target.relative_to(root).as_posix()
+    for pattern in get_setting().sensitive_patterns:
+        pat = pattern.rstrip("/")
+        if rel == pat or rel.startswith(pat + "/"):
+            raise ValueError(f"敏感文件拒绝访问:{path} 命中保护规则 {pattern!r}")
     return target
 
 
@@ -50,16 +58,36 @@ def read_file(path: str, db: DBSession, session_id: str) -> str:
     return text
 
 
+def _check_write_size(text: str, path: str) -> None:
+    """写盘前的大小校验:字符数 × 4 是 UTF-8 最坏字节数,超限拒绝。
+
+    为什么必须做:write_file 原来无上限,模型能一次写 100MB 把磁盘撑爆;
+    edit_file 更隐蔽——整文件 read_text() 全量读入,2GB 日志直接撑爆内存,
+    完全绕过 read_file 的 max_read_bytes。三者统一用同一上限。
+    """
+    limit = get_setting().max_read_bytes
+    if len(text.encode("utf-8")) > limit:
+        raise ValueError(f"内容过大:{path} 写入后超过上限 {limit} 字节,拒绝")
+
+
 def write_file(path: str, content: str, db: DBSession, session_id: str) -> str:
     p = _safe_path(path)
+    _check_write_size(content, path)
     p.parent.mkdir(parents=True,exist_ok=True) # 父目录不存在自动建,模型没有 mkdir 工具,不建会卡住
     p.write_text(content,encoding="utf-8")
     _record(db, session_id, "write", p)
     return f"已写入文件{path},共{len(content)}个字符"
 
 def edit_file(path: str, old_str: str, new_str: str, db: DBSession, session_id: str) -> str:
+    if not old_str:
+        raise ValueError("old_str 不能为空,否则替换位置不明确")
     p = _safe_path(path)
+    # 先看文件大小再读:和 read_file 同一道防护,别让 2GB 文件绕过上限
+    size = p.stat().st_size
+    if size > get_setting().max_read_bytes:
+        raise ValueError(f"文件过大:{path} 有 {size} 字节,超过上限,拒绝编辑")
     text = p.read_text(encoding="utf-8")
+    _check_write_size(text.replace(old_str, new_str, 1), path)
     n = text.count(old_str)
     if n == 0:
         raise ValueError(f"old_str在{path}里找不到、无法替换")

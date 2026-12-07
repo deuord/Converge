@@ -54,7 +54,9 @@ class SessionStore:
         不带 order 时用 updated_at 降序兜底(分页不排序结果不稳定)
         """
         stmt = select(SessionRow).where(SessionRow.deleted_at.is_(None), *filters)
-        stmt = stmt.order_by(*(q.order or [SessionRow.updated_at.desc()]))
+        # 兜底排序也要带唯一列:updated_at 相同的行跨查询顺序不稳定,翻页会重复/丢行。
+        # service 层 parse_sort 已带 tiebreaker,这里只防直接调 store 漏传的情况。
+        stmt = stmt.order_by(*(q.order or [SessionRow.updated_at.desc(), SessionRow.id.desc()]))
         return paginate(self.db, stmt, q)
 
     def save_pending(self, session_id: str, pending: dict | None):
