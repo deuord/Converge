@@ -105,13 +105,15 @@ async def chat_stream(messages, model=None, tools=None):
         #                    为空,tool_calls 里有 name/arguments
         #   delta.reasoning_content: 思考模型(DeepSeek-R1 等)的推理过程增量
         # 流末尾服务端会发一个 finish_reason 标记(stop/tool_calls/length),
-        # runner 将来靠它判断"正常结束还是被截断"
+        # runner 靠它判断"正常结束还是被截断"。把它和 delta 绑成元组透传:
+        # 只有最后一个 chunk 上 finish_reason 非空,其余都是 None,消费方照常用
         async for chunk in stream:
             if (
                 not chunk.choices
             ):  # usage 在末尾空 choices 的 chunk 上,v1.0 不统计 token,跳过
                 continue
-            yield chunk.choices[0].delta  # 整个 delta 交给 runner 解析
+            choice = chunk.choices[0]
+            yield choice.delta, choice.finish_reason
 
     # ---------------- 收尾:顺序不能反 ----------------
     # finally 而不是正常结束才关:调用方中途 break(用户取消/断连)时,

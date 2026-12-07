@@ -1,3 +1,4 @@
+import asyncio
 import inspect
 from collections.abc import Callable
 from typing import Any
@@ -31,7 +32,7 @@ class ToolRegistry:
     def definitions(self)->list[dict[str, Any]]:
         return self._definitions
 
-    def execute(self,name:str,arguments:dict[str,Any],context:dict[str,Any] | None = None) -> Any:
+    async def execute(self,name:str,arguments:dict[str,Any],context:dict[str,Any] | None = None) -> Any:
         handler = self.handlers.get(name)
         if handler is None:
             raise ValueError(f"工具 {name} 未注册")
@@ -41,9 +42,16 @@ class ToolRegistry:
         # 这种不接它们的工具要过滤掉,否则 TypeError。等价于业界 ToolRuntime
         # "框架只注入工具声明的依赖"。
         if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()):
-            return handler(**merged)
-        allowed = {k: v for k, v in merged.items() if k in sig.parameters}
-        return handler(**allowed)
+            call_args = merged
+        else:
+            call_args = {k: v for k, v in merged.items() if k in sig.parameters}
+        # 工具全是同步阻塞 IO(read_file 整文件读 / write / edit),asyncio 单线程,
+        # 直接在协程里同步调会把整个事件循环卡住——期间所有并发会话(含别的用户
+        # 正在流式输出的 token)全部停摆。同步 handler 丢默认线程池(3.9+ to_thread),
+        # 不改原函数、只改调用点;将来有真异步工具(async def)直接 await 即可。
+        if inspect.iscoroutinefunction(handler):
+            return await handler(**call_args)
+        return await asyncio.to_thread(handler, **call_args)
 
 
 # 模块级单例:进程内只有一份注册表(告诉模型的定义 + 按 name 找 handler 必须同一份,

@@ -452,4 +452,46 @@ ask_user 超时：Agent 提问后不操作 → 5 分钟超时 → Agent 收到 t
 > 本节记录相对原规划的实际落地决策与偏差，随实现推进持续补充。
 > 每条按「原方案 → 后果 → 原因 → 现方案」记，编号连续，新决策往下追加。
 
-（本版本尚未实现，待补充。）
+### 1. 工具执行失败回灌 tool 结果，不再冒泡终止回合（P0-1）
+
+- 原方案：`for c in calls_list:` 里 `registry.execute()` 裸调用、无 try/except。read_file 读不存在的文件 → FileNotFoundError 一路冒到外层 `except Exception` → 整个回合终止。
+- 后果：user + assistant(tool_calls) 已落库、tool 消息缺失，模型下一轮看到"自己调了工具但结果凭空消失"，会话历史残缺；后续正常工具也不会执行。
+- 原因：把"工具失败"当异常流程处理。业界口径一致（Anthropic Tool use / MCP Python SDK / Vellum）：每个 tool_use 必须有对应 tool_result，失败返回 **is_error 标记 + 错误文本**让模型自纠重试，工具失败是正常业务结果、不是协议层错误。
+- 现方案：每个 call 单独 try/except，失败时把 `str(err)` 包装成 tool 消息（content 前缀"工具执行失败:"）照常写入 session.messages + store + yield ToolCallEvent，不跳出循环、不影响其他工具；每个 tool_call_id 保证有配对 tool 消息。
+
+### 2. max_steps 用尽时发显式终态帧（P0-2）
+
+- 原方案：收尾仅 `if completed: yield DoneEvent()`，completed 只在 LLM 无 tool_calls 时置 True。
+- 后果：6 步（默认 agent_max_steps）全用于调工具时 completed 恒为 False → 不发 done 也不发 error，生成器静默走到头；前端状态机停在"生成中"直到 TCP 关闭被动结束。
+- 原因：循环收尾只考虑了"任务完成"一条分支，漏了"步数用尽任务未完成"。
+- 现方案：`completed: bool` 改为 `turn_status` 三态（done / max_steps / error）：循环正常耗尽默认 max_steps，收尾 yield ErrorEvent("已达到最大对话步数...")；异常路径在 except 已发 error、末尾不重复。任何路径都有显式终态帧。
+
+### 3. 异常路径事务 rollback + finally 兜底（P0-3）
+
+- 原方案：except 里不调 rollback；finally 里无条件 `store.append_message(...)` + `db.commit()`。
+- 后果：前面任一次写库失败 → SQLAlchemy 事务进入 aborted（`current transaction is aborted`），finally 里的补写 + commit 必然二次抛错且无人捕获（except 已结束），冒到 router 兜底层 → 前端收 502 + 500 两个错误帧，半截回复也没落库。
+- 原因：默认 sessionmaker autobegin 下无法显式 begin，误以为 finally 里补写必然成功；忽略 aborted 事务拒绝一切 SQL。
+- 现方案：except 里先 `db.rollback()` 恢复 Session；finally 里的 append_message + commit 包 try/except，失败时 logger.error + 嵌套 rollback 吞掉，不让异常从 finally 裸奔。
+
+### 4. 中间 assistant(tool_calls) 正文不落库，content 跨 step 粘接（P1-4）
+
+- 原方案：`content = ""` 定义在 for step 外面（:85），每个 step 的文本都往同一个变量累积；带 tool_calls 的 assistant 落库时只传 `tool_calls`，`content` 默认 None。
+- 后果：模型调工具前说的话（"我先看一下文件"）既没随本条 assistant(tool_calls) 落库，又被攒进全局 content 与后续 step 的文本粘成一条，finally 里整体落一条 assistant——前端边流式看到的多段文本，和数据库里的粘连历史不一致，归属错位。
+- 原因：思路是"只在结尾统一落一条最终 assistant"，漏了带 tool_calls 的每一步本身就是独立 assistant 消息，其正文应随本条一起落库。
+- 现方案：中间落库处补 `content=content or None`（store 与 session.messages 两处），落完立即 `content = ""`；最后一轮（无 tool_calls → done）的正文仍留在 content 走 finally 落库，finally 的 `if content:` 兜底逻辑不变。
+
+### 5. finish_reason 被丢弃，max_tokens 截断被当成正常完成（P1-5）
+
+- 原方案：chat_stream 只 `yield chunk.choices[0].delta`，流末的 `finish_reason`（stop/tool_calls/length）随手丢掉（注释自己写着"runner 将来靠它判断"但没实现）。
+- 后果：模型输出被 max_tokens 截断（finish_reason="length"）时无法感知，当正常完成发送 done——RAG/长文档场景的常见坑。
+- 原因：流式 yield 时只挑了 delta 字段，没意识到 finish_reason 在同一个 chunk 的 choices[0] 上。
+- 现方案：chat_stream 改为 `yield choice.delta, choice.finish_reason`（元组）；runner 解构并识别 `finish_reason == "length"` → `turn_status="truncated"`，收尾四态：done / truncated / max_steps / error，截断与步数用尽分开报，各有显式终态帧。
+
+### 6. 工具全是同步阻塞 IO，卡死事件循环（P1-6）
+
+- 原方案：`registry.execute` 是同步 `def`，file.py 的 read/write/edit/list_dir 直接用 `Path.read_text()` 等同步 IO，在 async `run_turn` 的循环里同步调用。
+- 后果：asyncio 单线程——一次大文件读取会卡住整个进程内所有并发会话，包括别的用户正在流式输出的 token（run_command 这种几十秒的命令影响更大）。
+- 原因：工具写成了同步风格，调用点没丢线程池（plan §2.7 伪代码写了 `await to_thread(registry.execute, c)`，实现没跟上）。
+- 现方案：`registry.execute` 改 `async def`——同步 handler 走 `await asyncio.to_thread(handler, **call_args)`（默认线程池），协程 handler（未来 async 工具）直接 await；chat.py 调用处加 `await`。异常语义不变（to_thread 内异常照常被 try/except 捕获，P0-1 回灌逻辑不受影响）；db Session 借 asyncio.Lock 保证同一会话串行、每请求独立 Session，跨线程安全。
+
+对比反思：这 6 个 bug 全部集中在同一条链路（run_turn/_react 循环 + registry.execute）且没有覆盖测试——v2.0 收尾补上 ReAct 循环 + 工具执行 + SSE 事件序列的测试（P1-8），防止同类问题回归。注意一个协同教训：实现记录 1-3 落盘后，run_turn 的 finally 块里一度是带 `...` 占位符的演示伪代码（对话框示例直接粘进去了），P1-5 修复时一并替换为真实实现——写文档时可以贴伪代码，落代码必须可运行。

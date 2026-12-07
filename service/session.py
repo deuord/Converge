@@ -23,7 +23,7 @@ class SessionService:
     def create(self) -> SessionRow:
         return self.store.create()
 
-    def get(self,session_id: str) -> SessionRow:
+    def get(self,session_id: str) -> SessionRow | None:
         return self.store.get(session_id)
 
     def delete(self,session_id: str) -> None:

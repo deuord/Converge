@@ -82,13 +82,18 @@ async def run_turn(db:DbSession,session:RuntimeSession,user_text:str,model:str |
             db.commit()
 
         # 4. ReAct 循环:模型不调工具就结束;调了就执行、回灌、再调下一轮
+        #    收尾三态:done(模型给了纯文本)/ max_steps(步数用尽仍未完成)/ error(异常);
+        #    每条路都要给前端一个显式终态帧,不能让流默默断掉
         content = ""
-        completed = False
+        turn_status = "max_steps"  # 默认按"未完成"处理,下面走到哪是哪
         try:
             for step in range(1, max_steps + 1):
-                # 一轮 LLM:收正文 + 按 index 攒 tool_calls 分片
+                # 一轮 LLM:收正文 + 按 index 攒 tool_calls 分片。
+                # finish_reason 是流末标记:若是 length,说明本轮被 max_tokens 截断,
+                # 不是正常完成——直接跳过工具阶段,由收尾把截断情况告知用户
                 buf: dict[int, dict[str, str]] = {}
-                async for delta in chat_stream(
+                truncated = False
+                async for delta, finish_reason in chat_stream(
                     session.messages,
                     model=model,
                     tools=registry.definitions,  # 一份注册表两用:这里给模型看
@@ -98,47 +103,75 @@ async def run_turn(db:DbSession,session:RuntimeSession,user_text:str,model:str |
                         yield ChunkEvent(content=delta.content)
                     if delta.tool_calls:
                         calls.buffer_tool_calls(buf, delta.tool_calls)
+                    if finish_reason == "length":
+                        truncated = True  # 输出被 max_tokens 截断,不算正常完成
 
                 # 流末才 json.loads,拿到完整的扁平 calls
                 calls_list = calls.parse_tool_calls(buf)
-                if not calls_list:
-                    completed = True  # 模型给了纯文本回复,循环结束
+                if not calls_list and not truncated:
+                    turn_status = "done"  # 模型给了纯文本回复,循环结束
                     break
 
                 api_calls = _to_api_tool_calls(calls_list)
 
-                # assistant(tool_calls) 落库 + 进上下文;库里存扁平、上下文放 API 格式
+                # assistant(tool_calls) 落库 + 进上下文;库里存扁平、上下文放 API 格式。
+                # 本步正文(模型调工具前说的话)必须一并落库,且落完立即清空 content,
+                # 否则多步下第 1 步的文本会粘到第 2 步前、前端看到的和服务端历史不一致
                 store.append_message(
-                    model, session.session_id, role="assistant", tool_calls=calls_list
+                    model, session.session_id, role="assistant",
+                    content=content or None, tool_calls=calls_list,
                 )
                 session.messages.append({
-                    "role": "assistant", "content": None, "tool_calls": api_calls
+                    "role": "assistant", "content": content or None,
+                    "tool_calls": api_calls,
                 })
+                content = ""
 
                 # 逐个执行工具 + 回灌 tool 消息(id 必须和 call 一一对应,否则 400)
+                # 工具执行失败是**业务结果**,不是异常流程:就地包装成错误文本回灌,
+                # 让模型自己看到、决定改参数重试;单个工具失败不影响其他工具执行
                 for c in calls_list:
-                    result = registry.execute(
-                        c["name"],
-                        c["arguments"],
-                        context={"db": db, "session_id": session.session_id},
-                    )
+                    try:
+                        result = await registry.execute(
+                            c["name"],
+                            c["arguments"],
+                            context={"db": db, "session_id": session.session_id},
+                        )
+                        tool_content = str(result)
+                        is_error = False
+                    except Exception as tool_err:
+                        logger.warning(
+                            "tool_exec_failed",
+                            session_id = session.session_id,
+                            tool = c["name"],
+                            args = c["arguments"],
+                            error=str(tool_err),
+                        )
+                        tool_content = f"工具执行失败: {str(tool_err)}"
+                        is_error = True
+                        # 不管成功还是失败,**必须**给每个 tool_call_id 塞一条 tool 消息
+                        # 否则模型下一轮会看到自己调了工具但结果凭空消失
                     session.messages.append({
                         "role": "tool",
                         "tool_call_id": c["id"],
-                        "content": str(result),
+                        "content": tool_content,
                     })
                     store.append_message(
                         model, session.session_id, role="tool",
-                        content=str(result), tool_call_id=c["id"],
+                        content=tool_content, tool_call_id=c["id"],
                     )
                     yield ToolCallEvent(
                         step=step,
                         name=c["name"],
                         args=c["arguments"],
-                        result=str(result),
+                        result=tool_content,
                     )
                 db.commit()
         except Exception as e:
+            turn_status = "error"  # except 里 yield 过 error 帧,末尾不再收尾
+            # 异常发生时事务可能已 abort,先 rollback 让 Session 恢复可用,
+            # 否则后续任何 SQL 都会报 InFailedSqlTransaction
+            db.rollback()
             # LLM/工具任意一步炸了统一转 error 事件;不回滚,半截留历史里由用户决定
             logger.error(
                 "react_turn_failed",
@@ -147,13 +180,42 @@ async def run_turn(db:DbSession,session:RuntimeSession,user_text:str,model:str |
                 error=str(e),
                 exc_info=(type(e), e, e.__traceback__),
             )
-            yield ErrorEvent(code = CODE_LLM_ERROR,message=str(e))
+            yield ErrorEvent(code=CODE_LLM_ERROR, message=str(e))
         finally:
-            # 正常结束/报错/被掐断三条路都要落已生成的正文:屏幕和历史一致(plan §2.5)
+            # 正常结束/截断/报错/步数耗尽四条路都要落已生成的正文(plan §2.5)。
+            # 这一步同样可能失败(事务已 abort / 连接断),必须自己兜底,
+            # 否则异常会从 finally 裸奔出去 — except 已结束,没有任何地方能接
             if content:
-                text = content if completed else content + "\n\n（回复已中断）"
-                store.append_message(model, session.session_id, role="assistant", content=text)
-            db.commit()
+                text = content if turn_status == "done" else content + "\n\n（回复已中断）"
+                try:
+                    store.append_message(
+                        model, session.session_id, role="assistant", content=text
+                    )
+                    db.commit()
+                except Exception as final_err:
+                    logger.error(
+                        "final_persist_failed",
+                        session_id=session.session_id,
+                        error=str(final_err),
+                        exc_info=(type(final_err), final_err, final_err.__traceback__),
+                    )
+                    try:
+                        db.rollback()  # 恢复 Session 可用,异常被吞掉,不再裸奔
+                    except Exception:
+                        pass
 
-        if completed:  # 出错时上面已 yield 过 error,不再收尾 done
+        # 每条路都有显式终态帧,前端状态机不会停在"生成中":
+        #   done → 正常完成;truncated → 输出被 max_tokens 截断;
+        #   max_steps → 步数用尽未完成;error → except 已发过,这里不补
+        if turn_status == "done":
             yield DoneEvent()
+        elif turn_status == "truncated":
+            yield ErrorEvent(
+                code=CODE_LLM_ERROR,
+                message="回复被 max_tokens 截断,内容可能不完整,请换个说法或加大模型的 max_tokens 再试",
+            )
+        elif turn_status == "max_steps":
+            yield ErrorEvent(
+                code=CODE_LLM_ERROR,
+                message=f"已达到最大对话步数({max_steps}步),任务未完成,请换个说法再试",
+            )
