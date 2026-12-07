@@ -1,12 +1,20 @@
 # tests/conftest.py — 测试基座:测试库指向 + 公共 fixture
 # 数据库指向必须在导入 main / store.db 之前设好:engine 在模块导入时就绑定连接串
-# 测试库默认就是本地 docker compose 那套(5434,本项目容器),可用 TEST_DATABASE_URL 换
+#
+# 测试库默认用独立的 mini_agent_test(不是开发库 mini_agent):
+#   之前直连开发库,测试造的会话/消息会真的落进你正在用的库,和数据混在一起。
+#   独立库 + 迁移建表,跑测试随便造数据,删库重建也只影响测试。
+# 首次使用先建库并迁移:
+#   docker exec mini-agent-pg psql -U agent -d postgres -c "CREATE DATABASE mini_agent_test;"
+#   DATABASE_URL=postgresql+psycopg://agent:agent123@localhost:5434/mini_agent_test \
+#     uv run alembic upgrade head
 import os
 
 import pytest
 
 TEST_DATABASE_URL = os.environ.get(
-    "TEST_DATABASE_URL", "postgresql+psycopg://agent:agent123@localhost:5434/mini_agent"
+    "TEST_DATABASE_URL",
+    "postgresql+psycopg://agent:agent123@localhost:5434/mini_agent_test",
 )
 os.environ["DATABASE_URL"] = TEST_DATABASE_URL
 

@@ -108,7 +108,13 @@ async def run_turn(db:DbSession,session:RuntimeSession,user_text:str,model:str |
 
                 # 流末才 json.loads,拿到完整的扁平 calls
                 calls_list = calls.parse_tool_calls(buf)
-                if not calls_list and not truncated:
+                if truncated:
+                    # 输出被 max_tokens 截断:本轮没有完整结论,不能再往下走。
+                    # 必须在这里显式收尾并 break——否则会带着空的 tool_calls 继续空转,
+                    # 白烧满 max_steps 次 LLM 调用,用户还只看到"步数用尽"
+                    turn_status = "truncated"
+                    break
+                if not calls_list:
                     turn_status = "done"  # 模型给了纯文本回复,循环结束
                     break
 
@@ -126,6 +132,9 @@ async def run_turn(db:DbSession,session:RuntimeSession,user_text:str,model:str |
                     "tool_calls": api_calls,
                 })
                 content = ""
+                # 立即提交:后面任何工具炸了,模型的调用意图也已经落库,
+                # 不会跟着工具的失败一起被 rollback 掉
+                db.commit()
 
                 # 逐个执行工具 + 回灌 tool 消息(id 必须和 call 一一对应,否则 400)
                 # 工具执行失败是**业务结果**,不是异常流程:就地包装成错误文本回灌,
@@ -138,19 +147,22 @@ async def run_turn(db:DbSession,session:RuntimeSession,user_text:str,model:str |
                             context={"db": db, "session_id": session.session_id},
                         )
                         tool_content = str(result)
-                        is_error = False
-                    except Exception as tool_err:
+                    except Exception as tool_err:  # noqa: BLE001 — 工具可能抛任意异常,一律当业务失败回灌
                         logger.warning(
                             "tool_exec_failed",
-                            session_id = session.session_id,
-                            tool = c["name"],
-                            args = c["arguments"],
+                            session_id=session.session_id,
+                            tool=c["name"],
+                            args=c["arguments"],
                             error=str(tool_err),
                         )
-                        tool_content = f"工具执行失败: {str(tool_err)}"
-                        is_error = True
-                        # 不管成功还是失败,**必须**给每个 tool_call_id 塞一条 tool 消息
-                        # 否则模型下一轮会看到自己调了工具但结果凭空消失
+                        # 工具内部可能已经执行过 SQL(如 _record 的 flush),失败会让
+                        # PG 事务进入 aborted 状态,后续任何 SQL 都报 InFailedSqlTransaction。
+                        # 必须先 rollback 让 Session 恢复可用,这条工具的副作用(最近文件记录)
+                        # 丢弃是可接受的——它本来就没成功
+                        db.rollback()
+                        tool_content = f"工具执行失败: {tool_err!s}"
+                    # 不管成功还是失败,**必须**给每个 tool_call_id 塞一条 tool 消息
+                    # 否则模型下一轮会看到自己调了工具但结果凭空消失
                     session.messages.append({
                         "role": "tool",
                         "tool_call_id": c["id"],
@@ -160,13 +172,14 @@ async def run_turn(db:DbSession,session:RuntimeSession,user_text:str,model:str |
                         model, session.session_id, role="tool",
                         content=tool_content, tool_call_id=c["id"],
                     )
+                    # 每条 tool 消息单独提交:一条工具失败不会连累已成功的那些
+                    db.commit()
                     yield ToolCallEvent(
                         step=step,
                         name=c["name"],
                         args=c["arguments"],
                         result=tool_content,
                     )
-                db.commit()
         except Exception as e:
             turn_status = "error"  # except 里 yield 过 error 帧,末尾不再收尾
             # 异常发生时事务可能已 abort,先 rollback 让 Session 恢复可用,
@@ -186,7 +199,12 @@ async def run_turn(db:DbSession,session:RuntimeSession,user_text:str,model:str |
             # 这一步同样可能失败(事务已 abort / 连接断),必须自己兜底,
             # 否则异常会从 finally 裸奔出去 — except 已结束,没有任何地方能接
             if content:
-                text = content if turn_status == "done" else content + "\n\n（回复已中断）"
+                if turn_status == "done":
+                    text = content
+                elif turn_status == "truncated":
+                    text = content + "\n\n（回复因长度上限被截断）"
+                else:
+                    text = content + "\n\n（回复已中断）"
                 try:
                     store.append_message(
                         model, session.session_id, role="assistant", content=text
@@ -199,10 +217,12 @@ async def run_turn(db:DbSession,session:RuntimeSession,user_text:str,model:str |
                         error=str(final_err),
                         exc_info=(type(final_err), final_err, final_err.__traceback__),
                     )
+                    # rollback 恢复 Session 可用;这里再炸(如连接已断)就没救了,
+                    # 记一行日志后吞掉——finally 里不能有异常逃出去
                     try:
-                        db.rollback()  # 恢复 Session 可用,异常被吞掉,不再裸奔
-                    except Exception:
-                        pass
+                        db.rollback()
+                    except Exception as rb_err:  # noqa: BLE001
+                        logger.error("final_rollback_failed", error=str(rb_err))
 
         # 每条路都有显式终态帧,前端状态机不会停在"生成中":
         #   done → 正常完成;truncated → 输出被 max_tokens 截断;

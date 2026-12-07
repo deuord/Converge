@@ -95,6 +95,9 @@ async def chat_stream(messages, model=None, tools=None):
             stream=True,
             stream_options={"include_usage": True},
             tools=tools,
+            # max_tokens 只在 models.yaml 配了才发:None 传过去上游会报错。
+            # 不配就用上游默认(此时 finish_reason 基本不会是 length,截断检测不触发)
+            max_tokens=mcfg.max_tokens,
         )
 
         # ---------------- 读流:AsyncStream 像异步版的文件对象 ----------------

@@ -4,8 +4,28 @@ from pathlib import Path
 from sqlalchemy import select
 from sqlalchemy.orm import Session as DBSession
 
+from config.setting import get_setting
 from store.model import RecentFile
 from tool.registry import ToolRegistry
+
+
+def _safe_path(path: str) -> Path:
+    """把模型给的路径收敛到 workspace 根之内,越界直接拒绝。
+
+    为什么必须做:模型(或被提示词注入劫持的模型)可以传任意路径,没有校验就能
+    读写 ~/.ssh/id_rsa、../../.env 这类文件。相对路径先按 workspace 根解析(而不是
+    按进程 CWD,否则 CWD 一变沙箱就跟着跑)。
+
+    用 resolve() 是因为要先展开 .. 和符号链接再判断——只看字面路径的话,workspace
+    内一个指向 /etc 的软链就能绕过去。is_relative_to 比 str.startswith 稳
+    (前缀相同但不同目录,比如 /a/workspace-evil,不会被误判为在根内)。
+    """
+    root = Path(get_setting().workspace_root).resolve()
+    raw = Path(path)
+    target = (raw if raw.is_absolute() else root / raw).resolve()
+    if not target.is_relative_to(root):
+        raise ValueError(f"路径越界:{path} 不在 workspace 根 {root} 之内,拒绝访问")
+    return target
 
 
 def _record(db:DBSession,session_id:str,op:str,path:Path) -> None:
@@ -19,20 +39,26 @@ def _record(db:DBSession,session_id:str,op:str,path:Path) -> None:
 
 
 def read_file(path: str, db: DBSession, session_id: str) -> str:
-    text = Path(path).read_text(encoding="utf-8")
-    _record(db, session_id, "read", path)
+    p = _safe_path(path)
+    # 先看大小再读:超限直接拒绝,不然一个 2GB 日志会同时撑爆内存和 LLM 上下文
+    size = p.stat().st_size
+    limit = get_setting().max_read_bytes
+    if size > limit:
+        raise ValueError(f"文件过大:{path} 有 {size} 字节,超过上限 {limit} 字节,拒绝读取")
+    text = p.read_text(encoding="utf-8")
+    _record(db, session_id, "read", p)
     return text
 
 
 def write_file(path: str, content: str, db: DBSession, session_id: str) -> str:
-    p = Path(path)
+    p = _safe_path(path)
     p.parent.mkdir(parents=True,exist_ok=True) # 父目录不存在自动建,模型没有 mkdir 工具,不建会卡住
     p.write_text(content,encoding="utf-8")
-    _record(db, session_id, "write", path)
+    _record(db, session_id, "write", p)
     return f"已写入文件{path},共{len(content)}个字符"
 
 def edit_file(path: str, old_str: str, new_str: str, db: DBSession, session_id: str) -> str:
-    p = Path(path)
+    p = _safe_path(path)
     text = p.read_text(encoding="utf-8")
     n = text.count(old_str)
     if n == 0:
@@ -40,15 +66,16 @@ def edit_file(path: str, old_str: str, new_str: str, db: DBSession, session_id: 
     if n > 1:
         raise ValueError(f"old_str在{path}里有多个匹配项,请多带几个字进行匹配")
     p.write_text(text.replace(old_str,new_str,1),encoding="utf-8")
-    _record(db, session_id, "edit", path)
+    _record(db, session_id, "edit", p)
     return f"已替换文件{path}里的目标文本（1处）"
 
 def list_recent_files(db:DBSession,session_id:str,limit:int = 20)->str:
+     # 上界必须设:模型传 limit=1000000 会把一百万行拉进内存再塞进上下文
      rows = db.execute(
         select(RecentFile)
         .where(RecentFile.session_id == session_id)
         .order_by(RecentFile.accessed_at.desc())
-         .limit(max(1, limit))
+         .limit(min(max(1, limit), 200))
      ).scalars().all()
      if not rows:
         return "暂无最近访问记录"
@@ -62,7 +89,7 @@ def list_recent_files(db:DBSession,session_id:str,limit:int = 20)->str:
 def list_dir(path:str = ".")->str:
     # 只读列目录:结构化、不经过 shell,所以 runner 不拦截、无需用户确认
     # (run_command 跑 ls 仍每次确认;引导模型看目录用本工具,见 plan 2.2 / ADR-0004 边界1)
-    p = Path(path)
+    p = _safe_path(path)
     if not p.exists():
         return f"路径不存在:{path}"
     if not p.is_dir():

@@ -16,8 +16,10 @@ models:
     base_url: https://api.xiaomimimo.com/v1
     model: mimo-v2.6-flash
 
-  - name: deepseek-chat
+  - name: DeepSeek-V4.1-Flash-1017
     provider: deepseek
     api_key: ${DEEPSEEK_API_KEY}
-    base_url: https://api.deepseek.com/v1
-    model: deepseek-chat
+    base_url: https://api.deepseek.com
+    model: deepseek-flash
+    # max_tokens 可选:配了才会触发 runner 的截断检测(finish_reason == "length"),
+    # 不配用上游默认。防单次回复跑飞的场景配上,例如 4096

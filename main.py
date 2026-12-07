@@ -3,6 +3,7 @@
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
 
 from common.logging import RequestLogMiddleware, setup_logging
 from common.response import register_exception_handlers
@@ -28,6 +29,20 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(title="Converge", lifespan=lifespan)
 app.add_middleware(RequestLogMiddleware)
+
+# CORS:浏览器跨域调 API 必须放行,否则前端 fetch 全被拦(前端 5173 → 后端 8000 就是跨域)。
+# allow_origins 不写 "*" 而是白名单:本项目工具能读写文件,放开任意来源等于让任何网页
+# 都能借用户浏览器驱动你的 agent。用环境变量 CORS_ORIGINS 覆写(逗号分隔)。
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=get_setting().cors_origins,
+    allow_credentials=True,
+    allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
+    allow_headers=["*"],
+    # SSE 必须暴露给前端 JS 读;不 expose 的响应头前端读不到
+    expose_headers=["X-Request-ID"],
+)
+
 register_exception_handlers(app)
 app.include_router(health_router)
 app.include_router(chat_router)

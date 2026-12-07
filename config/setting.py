@@ -19,6 +19,9 @@ class ModelConfig(BaseModel):
     api_key:str
     base_url:str
     model:str
+    # 本次回复最多生成多少 token;None = 不传,用上游默认。
+    # 设了它 runner 的截断检测(finish_reason == "length")才会真正触发
+    max_tokens:int | None = None
 
 class Setting(BaseSettings):
     """全局配置:default 指向 models 里某一项的 name"""
@@ -30,6 +33,14 @@ class Setting(BaseSettings):
     # env 里的值(如 AGENT_MAX_STEPS)可覆写字段;extra="ignore" 忽略无关环境变量
     model_config = SettingsConfigDict(extra="ignore")
     agent_max_steps: int = 6
+    # 工具沙箱根:所有文件工具的路径都必须在它之内(解析符号链接后仍然成立)。
+    # 默认项目根,这样 ./docs/xxx 相对路径天然可用;要读写别处用 WORKSPACE_ROOT 覆写
+    workspace_root: str = str(PROJECT_ROOT)
+    # read_file 的大小上限(字节):超限直接拒绝,不让模型把 2GB 日志读进内存和上下文
+    max_read_bytes: int = 2 * 1024 * 1024
+    # CORS 白名单:本项目工具能读写文件,放开任意来源等于让任何网页都能借用户浏览器
+    # 驱动你的 agent。env 里用逗号分隔覆写,如 CORS_ORIGINS="http://a.com,http://b.com"
+    cors_origins: list[str] = ["http://localhost:5173", "http://127.0.0.1:5173"]
 
     def get_model(self,name:str | None = None) -> ModelConfig:
         """按名字取模型;不传取默认。chat_stream 从这里拿 base_url/api_key"""

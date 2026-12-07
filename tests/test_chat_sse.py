@@ -15,14 +15,23 @@ def _frames(resp) -> list[dict]:
     ]
 
 
-def _fake_stream(texts, seen: list | None = None):
-    """假 LLM 流:按顺序吐文本增量;seen 收每轮收到的完整 messages(验上下文重建)"""
+def _fake_stream(texts, seen: list | None = None, finish_reason: str | None = "stop"):
+    """假 LLM 流:按顺序吐文本增量;seen 收每轮收到的完整 messages(验上下文重建)
+
+    真实 chat_stream 每轮 yield 的是 (delta, finish_reason) **元组**(见 llm/chat_stream.py),
+    假流必须保持同一个契约,否则 runner 里的 `async for delta, finish_reason in ...` 解包就炸。
+    finish_reason 默认 "stop"(正常结束);传 "length" 模拟被 max_tokens 截断。
+    """
 
     async def fake(messages, model=None, tools=None):
         if seen is not None:
             seen.append(messages)
         for t in texts:
-            yield SimpleNamespace(content=t)
+            # 只有最后一片带 finish_reason(真实流也是流末才有)
+            is_last = t is texts[-1]
+            yield SimpleNamespace(content=t, tool_calls=None), (
+                finish_reason if is_last else None
+            )
 
     return fake
 
@@ -105,3 +114,32 @@ def test_llm_failure_error_frame_has_502(client, monkeypatch):
     assert [f["type"] for f in frames] == ["session", "error"]
     assert frames[1]["code"] == 502
     assert "上游挂了" in frames[1]["message"]
+
+
+def test_truncated_reply_stops_immediately(client, monkeypatch, db):
+    """截断必须一轮就收尾:不能带着空 tool_calls 空转到 max_steps(白烧 LLM 调用)"""
+    calls: list = []
+
+    def counting_fake(texts, **kw):
+        inner = _fake_stream(texts, finish_reason="length")
+
+        async def fake(messages, model=None, tools=None):
+            calls.append(1)
+            async for item in inner(messages, model=model, tools=tools):
+                yield item
+
+        return fake
+
+    monkeypatch.setattr("service.chat.chat_stream", counting_fake(["半截话"]))
+    frames = _frames(client.post("/api/v1/chat", json={"content": "写一篇长文"}))
+
+    assert len(calls) == 1, "截断后不应继续调 LLM"
+    assert [f["type"] for f in frames] == ["session", "chunk", "error"]
+    assert "截断" in frames[-1]["message"]
+
+    # 半截正文也要落库,且明确标注被截断
+    sid = frames[0]["session_id"]
+    msgs = SessionStore(db).list_messages(sid)
+    assert msgs[-1].role == "assistant"
+    assert "半截话" in msgs[-1].content
+    assert "截断" in msgs[-1].content

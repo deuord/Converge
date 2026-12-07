@@ -3,6 +3,7 @@
 #   (lock / messages 快照 / pending 快照)
 # 单进程内共享(同一会话的并发请求拿到同一把锁);多实例部署时要换共享存储,后话
 import asyncio
+from collections import OrderedDict
 
 
 class RuntimeSession:
@@ -28,13 +29,23 @@ class RuntimeSession:
         self.lock = asyncio.Lock()
 
 
-_sessions: dict[str, RuntimeSession] = {}
+_sessions: OrderedDict[str, RuntimeSession] = OrderedDict()
+# 最多留多少个会话的运行时状态。超了淘汰最久没用的那个(OrderedDict 首项)。
+# 为什么必须有上限:这个字典只增不删的话,每聊一个新会话就永久占一个对象
+# (asyncio.Lock + messages 快照),长期运行的单机服务会缓慢泄漏内存。
+MAX_SESSIONS = 512
 
 
 def get_or_create(session_id: str) -> RuntimeSession:
     """按 session_id 取(或建)运行时 Session;库里没有的 id 由 SessionStore.create_session 生成"""
     s = _sessions.get(session_id)
-    if s is None:
-        s = RuntimeSession(session_id)
-        _sessions[session_id] = s
+    if s is not None:
+        # 命中就挪到末尾 = 标记"刚用过",淘汰时从最久没用的开始
+        _sessions.move_to_end(session_id)
+        return s
+    s = RuntimeSession(session_id)
+    _sessions[session_id] = s
+    # 淘汰只看"最近没被取过",不管锁是否被占用:被占用的那个说明刚访问过,必在末尾
+    while len(_sessions) > MAX_SESSIONS:
+        _sessions.popitem(last=False)
     return s

@@ -16,10 +16,6 @@ class ChatRequest(BaseModel):
     model: str | None = None  # models.yaml 里的别名,None 用默认
 
 
-class SessionRequest(BaseModel):
-    """创建会话请求;model 已移到消息层(ChatRequest.model),这里暂无字段"""
-
-
 class SessionOut(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 

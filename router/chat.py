@@ -42,7 +42,12 @@ async def _stream(req: ChatRequest, db: Session):
             row = svc.get(req.session_id)
             if row is None:
                 logger.warning("session_not_found",session_id=req.session_id)
-                yield sse(ErrorEvent(code=CODE_NOT_FOUND,message=f"session不存在或已删除:{req.session_id}").model_dump())
+                # 文案与 service/session.py、store/session_store.py 的 404 完全一致(含空格),
+                # 同一个错误在 SSE 帧和普通 JSON 响应里应该长得一样
+                yield sse(ErrorEvent(
+                    code=CODE_NOT_FOUND,
+                    message=f"session 不存在或已删除: {req.session_id}",
+                ).model_dump())
                 return
         else:
             row = svc.create()

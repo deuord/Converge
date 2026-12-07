@@ -1,6 +1,8 @@
 from logging.config import fileConfig
+import os
+
 from store.model import Base
-from sqlalchemy import engine_from_config
+from sqlalchemy import create_engine, engine_from_config
 from sqlalchemy import pool
 
 from alembic import context
@@ -26,6 +28,15 @@ target_metadata = Base.metadata
 # ... etc.
 
 
+def _database_url() -> str:
+    """连接串优先级:DATABASE_URL 环境变量 > alembic.ini。
+
+    为什么要环境变量优先:测试要连独立的 mini_agent_test 库,不能污染开发库 mini_agent。
+    alembic.ini 是写死的静态配置,CI / 测试 / 本地想换库时改文件太重,环境变量一次就够。
+    """
+    return os.environ.get("DATABASE_URL") or config.get_main_option("sqlalchemy.url")
+
+
 def run_migrations_offline() -> None:
     """Run migrations in 'offline' mode.
 
@@ -38,7 +49,7 @@ def run_migrations_offline() -> None:
     script output.
 
     """
-    url = config.get_main_option("sqlalchemy.url")
+    url = _database_url()
     context.configure(
         url=url,
         target_metadata=target_metadata,
@@ -57,11 +68,7 @@ def run_migrations_online() -> None:
     and associate a connection with the context.
 
     """
-    connectable = engine_from_config(
-        config.get_section(config.config_ini_section, {}),
-        prefix="sqlalchemy.",
-        poolclass=pool.NullPool,
-    )
+    connectable = create_engine(_database_url(), poolclass=pool.NullPool)
 
     with connectable.connect() as connection:
         context.configure(
