@@ -89,7 +89,9 @@ async def run_turn(db:DbSession,session:RuntimeSession,user_text:str,model:str |
         # 已落库 assistant(tool_calls) 但还没配对 tool 结果的 call id。
         # 断流(GeneratorExit)/异常时 finally 要给它们补占位,否则下次请求
         # 上下文里 assistant 带 tool_calls 却没有对应 tool 消息 → 上游直接 400。
-        unpaired: list[str] = []
+        # 用 set + discard 而不是 list + remove:上游异常若让同一 id 出现两次,
+        # remove 第二次会抛 ValueError 把整轮打成错误态,discard 则幂等无害。
+        unpaired: set[str] = set()
         try:
             for step in range(1, max_steps + 1):
                 # 一轮 LLM:收正文 + 按 index 攒 tool_calls 分片。
@@ -147,7 +149,7 @@ async def run_turn(db:DbSession,session:RuntimeSession,user_text:str,model:str |
 
                 # 本步所有 call 先记为"待配对";每执行完一个就移除,
                 # 断流/异常时剩下的由 finally 补占位(plan-v2.md §2.5/2.7)
-                unpaired = [c["id"] for c in calls_list]
+                unpaired = {c["id"] for c in calls_list}
 
                 # 逐个执行工具 + 回灌 tool 消息(id 必须和 call 一一对应,否则 400)
                 # 工具执行失败是**业务结果**,不是异常流程:就地包装成错误文本回灌,
@@ -187,7 +189,7 @@ async def run_turn(db:DbSession,session:RuntimeSession,user_text:str,model:str |
                     )
                     # 每条 tool 消息单独提交:一条工具失败不会连累已成功的那些
                     db.commit()
-                    unpaired.remove(c["id"])  # 已配对,不再需要占位
+                    unpaired.discard(c["id"])  # 已配对,不再需要占位(discard 幂等,重复 id 不炸)
                     yield ToolCallEvent(
                         step=step,
                         name=c["name"],

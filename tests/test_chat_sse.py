@@ -1,5 +1,6 @@
 # tests/test_chat_sse.py — /api/v1/chat SSE 链路:帧序 / error 帧 code / 落库
 # LLM 用假流替换(monkeypatch),不发真实请求
+import asyncio
 import json
 from types import SimpleNamespace
 
@@ -185,3 +186,52 @@ def test_truncated_with_half_json_tool_call_is_422_not_502(client, monkeypatch):
     assert "截断" in frames[-1]["message"]
     # 关键:不能是半截 JSON 泄漏出来的 JSONDecodeError 裸文本 / 500
     assert "JSONDecode" not in frames[-1]["message"]
+
+
+def test_disconnect_cancel_runs_runner_finally(monkeypatch):
+    """回归 bug:客户端断连时 router 取消挂起的 __anext__ 后若不 await,
+    aclosing 的 aclose() 会撞上"异步生成器仍在运行"抛 RuntimeError,而且
+    run_turn 的 finally(保半截正文 / 补 tool 占位)根本不执行,历史残留
+    无配对的 tool_calls → 下一轮重建上下文时上游 400。
+    """
+    import router.chat as chat_router
+
+    fake_row = SimpleNamespace(session_id="s-disconnect")
+
+    class FakeSvc:
+        def __init__(self, db):
+            pass
+
+        def create(self):
+            return fake_row
+
+        def get(self, sid):
+            return fake_row
+
+    finalized: list[bool] = []
+
+    async def slow_run_turn(db, session, user_text, model=None):
+        try:
+            yield SimpleNamespace(
+                model_dump=lambda: {"type": "chunk", "content": "半"}
+            )
+            await asyncio.sleep(60)  # 模拟 LLM 思考中,等待被断连取消
+        finally:
+            finalized.append(True)
+
+    monkeypatch.setattr(chat_router, "SessionService", FakeSvc)
+    monkeypatch.setattr(
+        chat_router, "get_or_create", lambda sid: SimpleNamespace(session_id=sid)
+    )
+    monkeypatch.setattr(chat_router, "run_turn", slow_run_turn)
+
+    async def drive():
+        req = SimpleNamespace(content="hi", session_id=None, model=None)
+        got = 0
+        async for _ in chat_router._stream(req, object()):
+            got += 1
+            if got == 2:  # session 帧 + 一个 chunk 帧后,模拟客户端断连
+                break
+
+    asyncio.run(drive())
+    assert finalized, "断连后 run_turn 的 finally 必须执行完"

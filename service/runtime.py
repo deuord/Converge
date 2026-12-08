@@ -45,7 +45,19 @@ def get_or_create(session_id: str) -> RuntimeSession:
         return s
     s = RuntimeSession(session_id)
     _sessions[session_id] = s
-    # 淘汰只看"最近没被取过",不管锁是否被占用:被占用的那个说明刚访问过,必在末尾
+    # 淘汰最久没被取过的会话,但**跳过正在持锁的**:
+    # move_to_end 只在回合开始(get_or_create)时做一次;回合中 LLM 可能等 30–120s,
+    # 期间若有 ≥512 个其他会话被访问,这个正在跑的会话会被挤到 OrderedDict 首部
+    # 并被 popitem 淘汰。此后同 session_id 的第二个请求 get_or_create 会新建一个
+    # 带新锁的 RuntimeSession → 同一会话两个回合真正并发,消息交错、占位插错位置,
+    # 下一轮重建上下文时 tool 消息配对错乱、上游 400。
+    # 做法是只在"没被占用"的候选里淘汰;满负载且全部持锁时上限会临时被突破,
+    # 这是可接受的(几百个活跃并发远小于泄漏风险),回合结束后它们自然变冷。
     while len(_sessions) > MAX_SESSIONS:
-        _sessions.popitem(last=False)
+        for old_id, old in _sessions.items():
+            if not old.lock.locked():
+                del _sessions[old_id]
+                break
+        else:
+            break  # 全在持锁,暂无可淘汰者;下一轮 get_or_create 再试
     return s

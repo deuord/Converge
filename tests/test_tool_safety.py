@@ -39,6 +39,18 @@ def test_safe_path_rejects_sensitive_files(workspace, monkeypatch):
         _safe_path("secret.txt")
 
 
+def test_safe_path_rejects_sensitive_files_case_insensitive(workspace):
+    """大小写不敏感文件系统(默认 macOS)上 .ENV / CONFIG/MODELS.YAML 指向同一物理
+    文件,但字符串匹配是大小写敏感的——不 casefold 就能绕过黑名单读到真 API key"""
+    (workspace / ".ENV").write_text("sk-real-secret")
+    (workspace / "CONFIG").mkdir()
+    (workspace / "CONFIG" / "MODELS.YAML").write_text("api_key: sk-secret")
+    with pytest.raises(ValueError, match="敏感文件"):
+        _safe_path(".ENV")
+    with pytest.raises(ValueError, match="敏感文件"):
+        _safe_path("CONFIG/MODELS.YAML")
+
+
 def test_safe_path_allows_normal_file(workspace):
     (workspace / "notes").mkdir()
     (workspace / "notes" / "a.md").write_text("ok")
@@ -80,4 +92,30 @@ def test_parse_rejects_incomplete_json():
 def test_parse_rejects_missing_id_or_name():
     buf = {0: {"id": "", "name": "read_file", "arguments": "{}"}}
     with pytest.raises(ToolCallBufferError, match="缺少 id 或 name"):
+        parse_tool_calls(buf)
+
+
+def test_parse_empty_arguments_defaults_to_empty_dict():
+    """部分供应商对无参工具发空串 arguments,应等价于 {} 而不是整轮 500"""
+    buf = {0: {"id": "c1", "name": "list_recent_files", "arguments": ""}}
+    assert parse_tool_calls(buf) == [
+        {"id": "c1", "name": "list_recent_files", "arguments": {}}
+    ]
+
+
+def test_parse_rejects_non_object_arguments():
+    """null / 数组传给 registry 的 {**arguments} 会 TypeError 被吞、白费一步,应明确报错"""
+    for raw in ("null", "[]"):
+        buf = {0: {"id": "c1", "name": "list_recent_files", "arguments": raw}}
+        with pytest.raises(ToolCallBufferError, match="不是 JSON 对象"):
+            parse_tool_calls(buf)
+
+
+def test_parse_rejects_duplicate_id_across_indexes():
+    """不同 index 共用同一 id → 下游两条同 tool_call_id 的 tool 消息 → 上游 400"""
+    buf = {
+        0: {"id": "dup", "name": "a", "arguments": "{}"},
+        1: {"id": "dup", "name": "b", "arguments": "{}"},
+    }
+    with pytest.raises(ToolCallBufferError, match="重复"):
         parse_tool_calls(buf)

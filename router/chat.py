@@ -82,9 +82,22 @@ async def _stream(req: ChatRequest, db: Session):
                     yield sse(ev.model_dump())
                     nxt = asyncio.ensure_future(events.__anext__())
             finally:
-                # 客户端断连/上层异常:把还挂着的 __anext__ 取消掉,别让后台任务泄漏
+                # 客户端断连/上层异常:把还挂着的 __anext__ 取消掉,别让后台任务泄漏。
+                # cancel() 之后必须 await 它跑完:aclosing 的 __aexit__ 会调 aclose(),
+                # 若生成器此刻还卡在 __anext__ 上(正在运行),aclose() 会抛
+                # "asynchronous generator is already running",而且 run_turn 的 finally
+                # (保半截正文 + 补 tool 占位)根本来不及执行——历史会残留无配对的
+                # tool_calls,下一轮重建上下文时上游直接 400。await 让取消传播到
+                # 生成器内部、finally 执行完,再退出 aclosing(实测 cancel 不 await
+                # → RuntimeError 且 finally 不跑;cancel + await → finally 正常跑)。
                 if not nxt.done():
                     nxt.cancel()
+                    try:
+                        await nxt
+                    except asyncio.CancelledError:
+                        pass  # 取消是预期结果,吞掉;生成器的 finally 已借这次 await 跑完
+                    except Exception:  # 关流阶段不让任何异常逃出去
+                        logger.warning("stream_finalize_failed", exc_info=True)
     except Exception as e:
         # 兜底:流已经开始,HTTP 状态码发不出去,DB 层/意外异常不转成裸断的流,
         # 统一补 error 帧(带 code);runner 已把 LLM 异常转 error 帧,能漏到这里的都是

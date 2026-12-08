@@ -29,9 +29,14 @@ def _safe_path(path: str) -> Path:
     # 也不许碰。否则提示词注入一句 read_file(".env") 就把密钥塞进 LLM 上下文和 SSE 帧。
     # 按"相对根的路径"匹配,避免误伤名字里恰好含 .env 的普通文件。
     rel = target.relative_to(root).as_posix()
+    # 双侧 casefold:macOS 默认文件系统大小写不敏感,.ENV / CONFIG/MODELS.YAML
+    # 与 .env / config/models.yaml 是同一个物理文件,却能在大小写敏感的字符串
+    # 匹配下绕过黑名单(实测 blocked=False 且文件存在)。Linux 生产无此问题,
+    # 但开发者常在 Mac 上跑,统一按大小写无关匹配最稳。
+    folded_rel = rel.casefold()
     for pattern in get_setting().sensitive_patterns:
-        pat = pattern.rstrip("/")
-        if rel == pat or rel.startswith(pat + "/"):
+        pat = pattern.rstrip("/").casefold()
+        if folded_rel == pat or folded_rel.startswith(pat + "/"):
             raise ValueError(f"敏感文件拒绝访问:{path} 命中保护规则 {pattern!r}")
     return target
 

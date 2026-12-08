@@ -31,8 +31,10 @@ def test_unhandled_exception_has_cors_header(monkeypatch):
         raise RuntimeError("db password=secret")
 
     app.include_router(router)
-    with TestClient(app, raise_server_exceptions=False) as c:
-        r = c.get("/_boom", headers={"Origin": "http://localhost:5173"})
+    # 不进 with:lifespan 会 ping 数据库,但本测试只验证异常处理器 + CORS,
+    # 不需要 DB;TestClient 不进上下文就不跑 lifespan,中间件/异常处理器照常生效。
+    c = TestClient(app, raise_server_exceptions=False)
+    r = c.get("/_boom", headers={"Origin": "http://localhost:5173"})
     assert r.status_code == 500
     assert r.json()["code"] == 500
     assert r.json()["message"] == "服务器内部错误"

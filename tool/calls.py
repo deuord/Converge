@@ -29,16 +29,34 @@ def buffer_tool_calls(buf: dict[int, dict[str, str]], deltas: list[Any]) -> None
 def parse_tool_calls(buf: dict[int, dict[str, str]]) -> list[dict[str, Any]]:
     # 拼接完整后才 json.loads —— 提前解析半截 json 会直接报错
     calls = []
+    seen_ids: set[str] = set()
     for index in sorted(buf):
         slot = buf[index]
         if not slot["id"] or not slot["name"]:
             raise ToolCallBufferError(f"工具调用 {index} 缺少 id 或 name")
+        # 同一个 id 出现在不同 index:下游会写两条相同 tool_call_id 的 tool 消息,
+        # OpenAI 兼容接口直接 400;且 runner 的 unpaired.remove(id) 第二次会抛
+        # ValueError 把整轮打成错误态。宁可现在明确报错,别让它流到下游。
+        if slot["id"] in seen_ids:
+            raise ToolCallBufferError(
+                f"工具调用 index={index} 的 id={slot['id']!r} 与其他调用重复,协议异常"
+            )
+        seen_ids.add(slot["id"])
         try:
-            arguments = json.loads(slot["arguments"])
+            # 无参工具(如 list_recent_files)部分供应商发空串,按 {} 处理;
+            # 但截断的半截 JSON 仍必须报错(不能把 '{"path":' 当无参吞掉)。
+            arguments = json.loads(slot["arguments"] or "{}")
         except json.JSONDecodeError as e:
             raise ToolCallBufferError(
                 f"工具调用 {index}({slot['name']})的参数不是完整 JSON: {slot['arguments']!r}"
             ) from e
+        # 参数必须是 JSON 对象:registry.execute 用 {**arguments} 展开,
+        # null/数组会 TypeError 被工具失败兜底吞掉、白费一步;这里明确报错,
+        # 让 error 帧给出准确原因而不是泛化 500。
+        if not isinstance(arguments, dict):
+            raise ToolCallBufferError(
+                f"工具调用 {index}({slot['name']})的参数不是 JSON 对象: {arguments!r}"
+            )
         calls.append({"id": slot["id"], "name": slot["name"], "arguments": arguments})
 
     return calls
