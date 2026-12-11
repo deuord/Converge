@@ -2,7 +2,9 @@ from tool.registry import ToolRegistry
 
 
 def ask_user(question:str,options:list[str]|None=None) -> str:
-    """占位实现:正常情况下 runner 会拦截,不会走到这里 留一个能跑的实现,方便单独测试工具本身(不经过 runner 时直接调)"""
+    """占位实现:正常情况下 runner 会拦截,不会走到这里。
+    留一个能跑的实现,方便单独测试工具本身(不经过 runner 时直接调)。
+    无超时:用户不回答就一直等,系统不替用户做决定(可靠性原则,见实现记录 8)。"""
     return f"（需要用户回答）{question}{options}"
 
 def register(registry:ToolRegistry) -> None:

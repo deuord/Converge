@@ -7,6 +7,7 @@ import structlog
 from sqlalchemy.orm import Session as DbSession
 
 from common.event import (
+    AskUserEvent,
     ChunkEvent,
     ConfirmRequestEvent,
     DoneEvent,
@@ -14,6 +15,7 @@ from common.event import (
     Event,
     ToolCallEvent,
 )
+from common.obs import add_metric, log_event, now_monotonic
 from common.response import (
     CODE_AGENT_INCOMPLETE,
     CODE_BAD_REQUEST,
@@ -25,6 +27,7 @@ from llm.chat_stream import LLMError, chat_stream
 from service.runtime import RuntimeSession
 from store.session_store import SessionStore
 from tool import calls
+from tool.ask_user import register as register_ask_user_tools
 from tool.command import is_auto_approved
 from tool.command import register as register_command_tools
 from tool.file import register as register_file_tools
@@ -36,6 +39,7 @@ logger = structlog.get_logger(__name__)
 # execute() 按 name 分发,共用同一份注册表,不会出现"告诉模型有这工具但执行不到"。
 register_file_tools(registry)
 register_command_tools(registry)  # v2.1:run_command 也进注册表(确认在 runner 层做)
+register_ask_user_tools(registry)  # v2.2:ask_user 进注册表(拦截在 runner 层做)
 
 
 def _to_api_tool_calls(tool_calls: list[dict]) -> list[dict]:
@@ -114,6 +118,10 @@ async def _react(
     """
     store = SessionStore(db)
     max_steps = get_setting().agent_max_steps
+    started = now_monotonic()  # v2.4 观测:回合耗时
+    tool_calls_ok = 0
+    tool_calls_fail = 0
+    steps_used = 0
     content = ""
     turn_status = "max_steps"  # 默认按"未完成"处理,下面走到哪是哪
     # 已落库 assistant(tool_calls) 但还没配对 tool 结果的 call id。
@@ -181,6 +189,7 @@ async def _react(
 
             # 逐个执行本步的 tool_calls。用 while 而非 for:
             # 断点续跑要从 call_start 继续,且执行中可能再次遇断点而提前 return。
+            steps_used = step
             while i < len(calls_list):
                 c = calls_list[i]
 
@@ -203,6 +212,7 @@ async def _react(
                         "model": model,
                     }
                     _save_pending(store, db, session, pending)
+                    log_event("confirm", session_id=session.session_id, action="requested", cmd=pending["args"].get("cmd"))
                     # 断点接管了当前及后续 call:不当成"中断丢结果"补占位,
                     # resume 会按顺序补 tool 消息;这里清空避免 finally 抢先写占位。
                     unpaired = set()
@@ -214,6 +224,34 @@ async def _react(
                     )
                     return  # 结束本段,不执行、不挂起连接
 
+                # ---- v2.2 断点拦截:ask_user → 存断点 + AskUserEvent + 结束本段 ----
+                # 与 confirm 同构,只是断点 kind 不同。不走 registry.execute。
+                # 无超时:expires_at 恒 None,用户不回答就一直等——超时后系统
+                # 自动替用户选默认值会降低可靠性(见实现记录 8)。
+                if c["name"] == "ask_user":
+                    pending = {
+                        "kind": "ask_user",
+                        "step": step,
+                        "call_index": i,
+                        "calls": calls_list,
+                        "tool_call_id": c["id"],
+                        "name": c["name"],
+                        "args": c["arguments"],
+                        "created_at": time.time(),
+                        "expires_at": None,  # 永不超时:用户不回答就一直等
+                        "model": model,
+                    }
+                    _save_pending(store, db, session, pending)
+                    log_event("ask_user", session_id=session.session_id, action="requested", question=pending["args"].get("question"))
+                    unpaired = set()  # 断点接管,resume 会补 tool 消息
+                    yield AskUserEvent(
+                        step=step,
+                        tool_call_id=c["id"],
+                        question=str(c["arguments"].get("question", "")),
+                        options=c["arguments"].get("options"),
+                    )
+                    return  # 结束本段,等用户回答
+
                 # 普通工具(含白名单命令)直接执行;同步 handler 走线程池不卡事件循环。
                 # 工具失败是**业务结果**,就地包装成错误文本回灌,让模型自纠。
                 try:
@@ -223,7 +261,11 @@ async def _react(
                         context={"db": db, "session_id": session.session_id},
                     )
                     tool_content = str(result)
+                    tool_calls_ok += 1
+                    log_event("tool_call", tool=c["name"], ok=True)
                 except Exception as tool_err:  # noqa: BLE001 — 工具可能抛任意异常,一律当业务失败回灌
+                    tool_calls_fail += 1
+                    log_event("tool_call", tool=c["name"], ok=False)
                     logger.warning(
                         "tool_exec_failed",
                         session_id=session.session_id,
@@ -273,6 +315,20 @@ async def _react(
         else:
             yield ErrorEvent(code=CODE_INTERNAL_ERROR, message="服务器内部错误")
     finally:
+        # v2.4 观测:回合埋点放 finally,确保 done/截断/步数耗尽/断点/断连
+        # 所有路径都记到(断点路径是 return,不会走末尾的终态帧)。
+        latency_ms = round((now_monotonic() - started) * 1000, 1)
+        log_event(
+            "turn",
+            session_id=session.session_id,
+            status=turn_status,
+            steps=steps_used,
+            tools_ok=tool_calls_ok,
+            tools_fail=tool_calls_fail,
+            latency_ms=latency_ms,
+        )
+        add_metric("turn_latency_ms_total", latency_ms)
+
         # GeneratorExit(前端断流/aclose)不走 except Exception,所以未配对 call
         # 的占位补在这里:否则历史里 assistant(tool_calls) 没有配对 tool 消息,
         # 下次请求重建上下文时上游直接 400(plan-v2.md §2.5/2.7 一致性兜底)。
@@ -382,6 +438,18 @@ async def resume_turn(
             yield ErrorEvent(code=CODE_BAD_REQUEST, message="断点不匹配（可能已回答或已过期）")
             return
 
+        # v2.4 观测:人机交互等待时长 + 回答分布
+        wait_ms = round((time.time() - pending.get("created_at", time.time())) * 1000, 1)
+        log_event(
+            pending.get("kind", "unknown"),
+            session_id=session.session_id,
+            action="answered",
+            wait_ms=wait_ms,
+            status=answer.get("status"),  # ask_user 三态;confirm 为 None
+            approve=answer.get("approve"),  # confirm 二态
+        )
+        add_metric("human_wait_ms_total", wait_ms)
+
         # 先清断点,再补结果:即使后续执行失败,断点也不会卡住用户
         _save_pending(store, db, session, None)
 
@@ -389,26 +457,45 @@ async def resume_turn(
         _rebuild_messages(store, session)
 
         use_model = model or pending.get("model")
-        approved = bool(answer.get("approve"))
-        if approved:
-            try:
-                result = await registry.execute(
-                    pending["name"],
-                    pending["args"],
-                    context={"db": db, "session_id": session.session_id},
-                )
-                result_text = str(result)
-            except Exception as e:  # noqa: BLE001 — 工具失败当业务结果回灌
-                db.rollback()
-                logger.warning(
-                    "resume_tool_failed",
-                    session_id=session.session_id,
-                    tool=pending["name"],
-                    error=str(e),
-                )
-                result_text = f"工具执行失败: {e!s}"
+        kind = pending.get("kind")
+        cancelled = False
+
+        if kind == "confirm":
+            # confirm 二态:approve=true 执行命令,false 拒绝
+            if bool(answer.get("approve")):
+                try:
+                    result = await registry.execute(
+                        pending["name"],
+                        pending["args"],
+                        context={"db": db, "session_id": session.session_id},
+                    )
+                    result_text = str(result)
+                except Exception as e:  # noqa: BLE001 — 工具失败当业务结果回灌
+                    db.rollback()
+                    logger.warning(
+                        "resume_tool_failed",
+                        session_id=session.session_id,
+                        tool=pending["name"],
+                        error=str(e),
+                    )
+                    result_text = f"工具执行失败: {e!s}"
+            else:
+                result_text = "用户拒绝执行该命令"
+        elif kind == "ask_user":
+            # ask_user 三态:answered / declined / cancelled。无 timeout 态:
+            # 用户不回答就一直等,系统不替用户做决定(可靠性原则)。
+            status = answer.get("status", "answered")
+            if status == "cancelled":
+                # 取消也要写 tool 结果,否则 assistant(tool_calls) 无配对 → 下次 400
+                result_text = "用户取消了整个任务"
+                cancelled = True
+            elif status == "declined":
+                result_text = "用户拒绝回答此问题,请基于合理假设继续"
+            else:  # answered:拿用户给的答案
+                result_text = str(answer.get("answer", ""))
         else:
-            result_text = "用户拒绝执行该命令"
+            # 未知 kind:当业务错误回灌,不裸崩
+            result_text = f"未知的断点类型:{kind}"
 
         # 补上断点那条 call 的 tool 消息;id 必须和 pending 的 call 一致,否则 400
         session.messages.append({
@@ -425,6 +512,11 @@ async def resume_turn(
             step=pending["step"], name=pending["name"],
             args=pending["args"], result=result_text,
         )
+
+        if cancelled:
+            # 用户取消整个任务:tool 结果已补、历史合法,直接收尾,不再调 LLM
+            yield DoneEvent()
+            return
 
         # 从 call_index+1 继续:之前的 call 结果已在库里,绝不重跑
         async with aclosing(

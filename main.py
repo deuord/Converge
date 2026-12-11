@@ -11,6 +11,7 @@ from config.setting import get_setting
 from llm.chat_stream import close_clients
 from router.chat import router as chat_router
 from router.health import router as health_router
+from router.metrics import router as metrics_router
 from router.session import router as session_router
 from store.db import ping
 
@@ -49,3 +50,4 @@ register_exception_handlers(app)
 app.include_router(health_router)
 app.include_router(chat_router)
 app.include_router(session_router)
+app.include_router(metrics_router)

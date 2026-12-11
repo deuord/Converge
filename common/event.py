@@ -36,12 +36,13 @@ class ConfirmRequestEvent(BaseModel):
 
 class AskUserEvent(BaseModel):
     # 澄清提问请求:yield 出这个事件后本段立即结束,等调用方发 resume(见 plan §2.6)
+    # 无超时字段:用户不回答就一直等。超时后由系统替用户做决定会降低可靠性,
+    # 这是明确的可靠性原则裁决(见实现记录 8),不要再加回 timeout_seconds。
     type: Literal["ask_user"] = "ask_user"
     step: int = 0
     tool_call_id: str = ""  # 关联键,与 confirm 一致
     question: str = ""
     options: list[str] | None = None  # None = 无选项、自由输入
-    timeout_seconds: int = 300
 
 
 # runner 的返回类型:消费方(async for ev in run_turn(...))拿到的就是这个联合类型之一

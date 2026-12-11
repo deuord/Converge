@@ -8,9 +8,20 @@ import asyncio
 import structlog
 from openai import AsyncOpenAI
 
+from common.obs import add_metric, log_event, now_monotonic
 from config.setting import get_setting
 
 logger = structlog.get_logger(__name__)
+
+
+# v2.4 系统提示:约束工具使用纪律,重点防 ask_user 滥用(plan §2.2)。
+# 注入点幂等(chat_stream 里判断),将来自定义人设可在 messages 头部自己放 system 覆盖。
+_SYSTEM_PROMPT = """你是一个能使用工具的编程助手。遵守以下规则：
+1. 先自己查（读文件、看目录、执行命令），能推断出来的不要问用户。
+2. 需要用户输入时用 ask_user：需求歧义、多方案选择、缺关键信息、同一工具连续失败 2 次后求助。
+   一轮对话最多问 2-3 个问题，避免挤牙膏式连续追问；每次只问一个，答完再决定下一个。
+3. 危险命令（写操作、复合命令、管道等）会先向用户请求确认，用户可能拒绝，准备好按拒绝结果调整。
+4. 工具参数用 JSON 对象传入；读文件注意路径在允许的工作区内。"""
 
 
 class LLMError(Exception):
@@ -73,6 +84,8 @@ async def chat_stream(messages, model=None, tools=None):
     # 这里只负责"按模型别名取现成的";连接池复用 → TCP/TLS 握手只做一次
     mcfg = get_setting().get_model(model)
     client = _get_client(mcfg)
+    started = now_monotonic()  # v2.4 观测:LLM 调用延迟从 create 前算起
+    usage_total = 0  # 末尾 usage chunk 里的总 token,流结束后记入计数
 
     # ---------------- create:对应 POST /v1/chat/completions 的请求体 ----------------
     # 常用参数(v1.0 用到的 + 之后会用到的,都在这认识一遍):
@@ -97,6 +110,11 @@ async def chat_stream(messages, model=None, tools=None):
     # 注意各兼容供应商支持度不一:参数发了对方不认识会被忽略或报错,
     # 所以 v1.0 只发协议最通用的几个,别家的私有参数(如 mimo 的 thinking)
     # 不写死在这里,将来要开就进 models.yaml 按模型配置
+    # v2.4:注入系统提示——引导模型合理使用工具(plan §2.2 ask_user 防滥用)。
+    # 幂等:调用方若已在 messages 头部放过 system,就不重复插(支持将来自定义人设)。
+    if not messages or messages[0].get("role") != "system":
+        messages = [{"role": "system", "content": _SYSTEM_PROMPT}, *messages]
+
     # 流式 create 要 await,返回 AsyncStream;异常时 stream 未赋值
     try:
         stream = await client.chat.completions.create(
@@ -135,15 +153,25 @@ async def chat_stream(messages, model=None, tools=None):
                 # 之前直接 continue 丢掉了——token 用量是计费/观测的关键数据,
                 # 这里至少记进日志,将来接 metrics(plan §1.6)也有出口。
                 if getattr(chunk, "usage", None) is not None:
-                    logger.info(
+                    usage_total = chunk.usage.total_tokens or 0
+                    log_event(
                         "llm_usage",
                         model=mcfg.name,
                         prompt_tokens=chunk.usage.prompt_tokens,
                         completion_tokens=chunk.usage.completion_tokens,
-                        total_tokens=chunk.usage.total_tokens,
+                        total_tokens=usage_total,
                     )
+                    add_metric("llm_tokens_total", usage_total)
                 continue
             choice = chunk.choices[0]
             yield choice.delta, choice.finish_reason
     finally:
-        await stream.close()
+        # v2.4 观测:每次 LLM 调用的延迟 + token 记账(plan-common §1.6)。
+        # close 失败不能掩盖原始异常(502/500 分类依赖它),自己吞掉记日志。
+        latency_ms = round((now_monotonic() - started) * 1000, 1)
+        log_event("llm_call", model=mcfg.name, latency_ms=latency_ms, total_tokens=usage_total)
+        add_metric("llm_latency_ms_total", latency_ms)
+        try:
+            await stream.close()
+        except Exception as close_err:  # noqa: BLE001
+            logger.warning("llm_stream_close_failed", error=str(close_err))

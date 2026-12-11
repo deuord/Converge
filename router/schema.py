@@ -19,11 +19,18 @@ class ChatRequest(BaseModel):
 
 
 class ResumeRequest(BaseModel):
-    """断点续跑请求(confirm/ask_user 共用)。关联键是 tool_call_id,迟到/重发/串题靠它挡住。"""
+    """断点续跑请求(confirm/ask_user 共用)。关联键是 tool_call_id,迟到/重发/串题靠它挡住。
+
+    confirm:   approve=true 执行 / false 拒绝
+    ask_user:  status=answered/declined/cancelled,answer 是用户给的答案
+               (无 timeout 态:用户不回答就一直等,系统不替用户做决定)
+    """
     session_id: str = Field(min_length=1, max_length=64)
     tool_call_id: str = Field(min_length=1, max_length=64)
     kind: str = Field(min_length=1, max_length=32)  # confirm | ask_user
-    approve: bool  # confirm: true 执行 / false 拒绝;ask_user 扩展时复用
+    approve: bool = False  # confirm 用
+    status: str | None = Field(default=None, max_length=32)  # ask_user 用
+    answer: str | None = Field(default=None, max_length=100_000)  # ask_user answered 用
     model: str | None = Field(default=None, max_length=64)
 
 

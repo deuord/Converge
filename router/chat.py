@@ -124,6 +124,8 @@ async def resume(req: ResumeRequest, db: Annotated[Session, Depends(get_db)]):
                     "tool_call_id": req.tool_call_id,
                     "kind": req.kind,
                     "approve": req.approve,
+                    "status": req.status,
+                    "answer": req.answer,
                 },
                 model=req.model,
             ),

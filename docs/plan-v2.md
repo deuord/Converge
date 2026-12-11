@@ -502,3 +502,16 @@ ask_user 超时：Agent 提问后不操作 → 5 分钟超时 → Agent 收到 t
 - 后果：模型调 run_command 时要么不被拦截（危险命令直接执行）、要么根本看不到这个工具（没注册）；文档与代码脱节，后续 v2.2 ask_user / v2.3 多步串联依赖的断点底座事实上不存在。
 - 原因：把从原项目照搬的实现记录当作本仓库的落地证明，只抄了结论、没接代码；确认若挂起 SSE 长连接还会被代理/断连掐断，必须走"存断点、结束本段、新请求续跑"的分段模型。
 - 现方案：`service/chat.py` 拆出 `_react`（ReAct 循环）+ `run_turn`（首段）+ `resume_turn`（续段），两者共用 session.lock；runner 注册 command 工具，遇非白名单 run_command → 构造 pending（kind/step/call_index/calls/tool_call_id/args）写入 session.pending(JSONB) + commit → yield ConfirmRequestEvent → return 结束本段（不挂连接）；resume_turn 以 tool_call_id + kind 校验回执（挡迟到/重发/串题），同意则执行、拒绝则回灌"用户拒绝执行该命令"，补上配对 tool 消息后从 call_index+1 继续 _react，绝不重跑已执行的 call；router 抽公共 `_sse_stream` 供 chat/resume 两条路共用心跳+断连关闭；有 pending 时发新消息报 400 不追加。白名单 `is_auto_approved` 用 shlex 分词 + 拒 shell 元字符 + 程序名精确匹配 + git 只读子命令 + find 危险参数，定位是减扰不是安全边界。新增 test_command.py（注入绕过）+ test_breakpoint.py（确认/同意/拒绝/串题/无断点/占用拦截）覆盖。
+### 8. ask_user 去掉超时：用户不回答就一直等，系统不替用户做决定
+
+- 原方案：§2.2 / §2.6 定 ask_user 有 300s 惰性超时（断点存 expires_at，resume 时比对 now，超时回灌"用户超时未响应，请基于合理假设继续"让 Agent 自行决策）；AskUserEvent/前端 Schema 都带 timeout_seconds。
+- 后果：用户没及时回答时，系统按超时自动替用户选一个"合理假设"继续跑——用户从未授权这个假设，任务可能沿错误方向走完，结果不可信；可靠性从"等人确认"退化成"系统猜"。
+- 原因：超时续跑本质是把"缺信息时的决策权"从用户转移到系统，而 ask_user 的触发场景恰恰是 Agent 自己判断不了（歧义/多方案/缺关键信息）——让同一个判断不了的系统在超时后自己拍板，是可靠性倒退。用户明确裁决：这是可靠性原则问题，宁可一直等也不替用户做决定。
+- 现方案：AskUserEvent 删 timeout_seconds 字段（`common/event.py`），ask_user 断点 `expires_at` 恒 None，resume 三态只保留 answered / declined / cancelled（无 timeout 态），取消也写 tool 结果保证历史合法；前端 `Converge-web/src/api/types.ts` 同步删字段、ResumeRequest 加 status/answer。测试断言"无 timeout 态、不编造默认回答"。CLI 侧交互同样无超时（input 一直等）。原 timeout 相关规划段落为历史记录，以本条为准。
+
+### 9. v2.4 收尾：观测埋点 + /api/metrics + 系统提示 + CLI 落地
+
+- 原方案：plan-common §1.6 的 obs.log_event、LLM/回合/人机交互埋点、GET /api/metrics、系统 prompt 引导 ask_user 防滥用、CLI 一问一答都写在任务清单里，代码里一个都没有（只有 chat_stream 里一行 logger.info("llm_usage")）。
+- 后果：ReAct 多步出问题无法从日志量化每步耗时/成败与 token 成本；ask_user 无系统级防滥用约束（模型可能挤牙膏式追问）；v2 阶段无终端交互方式，只能靠 curl + 手工拼 SSE。
+- 原因：v2.0～v2.3 优先跑通 ReAct/断点主链，收尾项一直挂在清单上没落地。
+- 现方案：新增 `common/obs.py`（structlog JSON 日志 + 线程安全内存计数，遵循"不手写 metrics.jsonl"约定，plan-v1 §1.3），在 llm/chat_stream（延迟/token）、service/chat 的 _react（回合状态/步数/tool 成败/耗时）、断点创建与 resume（等待时长/回答分布）三处埋点；新增 `router/metrics.py` 的 GET /api/metrics 聚合端点（事件计数 + 累计量 + derived 均值）；llm/chat_stream 幂等注入系统提示（调用方已放 system 则不覆盖，引导先查再问、最多 2-3 问、连续失败 2 次再求助）；新增 `cli.py` 一问一答终端交互（run_turn/resume_turn 直接驱动，confirm/ask_user 就地 input，无超时）。新增 test_obs / test_llm_prompt 覆盖真计数与幂等注入。
