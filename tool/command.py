@@ -1,7 +1,8 @@
 # app/tools/command.py — 命令执行工具:只管执行,执行前的确认在 runner 层存断点等用户回答(见 plan 2.5)
 import shlex
 import subprocess
-from registry import ToolRegistry
+
+from tool.registry import ToolRegistry
 
 # 只读命令自动放行白名单(免确认)。定位是"减少打扰",不是安全边界:
 # 只放行"单条简单只读命令",任何复合结构/元字符/拿不准的一律不批(见 ADR-0004 决策7)
@@ -39,15 +40,14 @@ def is_auto_approved(cmd:str)-> bool:
         return len(tokens)>=2 and tokens[1] in _READONLY_GIT_SUBCMDS
     if prog not in _READONLY_CMDS:
         return False
-    if prog == "find" and any(t in _FIND_FORBIDDEN_OPTS for t in tokens):
-        return False
-    return True
+    return not (prog == "find" and any(t in _FIND_FORBIDDEN_OPTS for t in tokens))
 
 def run_command(cmd:str,cwd:str = ".")->str:
     try:
         r = subprocess.run(
             cmd,
             shell=True,
+            check=False,  # 非零退出码是业务结果(回灌给模型自纠),不是 Python 异常
             cwd=cwd,
             capture_output=True,
             text=True,

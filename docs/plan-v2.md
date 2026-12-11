@@ -495,3 +495,10 @@ ask_user 超时：Agent 提问后不操作 → 5 分钟超时 → Agent 收到 t
 - 现方案：`registry.execute` 改 `async def`——同步 handler 走 `await asyncio.to_thread(handler, **call_args)`（默认线程池），协程 handler（未来 async 工具）直接 await；chat.py 调用处加 `await`。异常语义不变（to_thread 内异常照常被 try/except 捕获，P0-1 回灌逻辑不受影响）；db Session 借 asyncio.Lock 保证同一会话串行、每请求独立 Session，跨线程安全。
 
 对比反思：这 6 个 bug 全部集中在同一条链路（run_turn/_react 循环 + registry.execute）且没有覆盖测试——v2.0 收尾补上 ReAct 循环 + 工具执行 + SSE 事件序列的测试（P1-8），防止同类问题回归。注意一个协同教训：实现记录 1-3 落盘后，run_turn 的 finally 块里一度是带 `...` 占位符的演示伪代码（对话框示例直接粘进去了），P1-5 修复时一并替换为真实实现——写文档时可以贴伪代码，落代码必须可运行。
+
+### 7. v2.1 命令确认真正落地：断点存库 + 分段续跑，而非挂起连接
+
+- 原方案：文档 §任务清单把 v2.1（run_command + 确认 + 断点 + resume）写成"已完成"，但代码里只有孤立的 `tool/command.py`（还带 `from registry import` 的导入 bug），runner 没注册它、没有 pending 拦截、没有 resume_turn、没有 /api/chat/resume 端点——`session.pending` 字段从建表起就从没被写入过。
+- 后果：模型调 run_command 时要么不被拦截（危险命令直接执行）、要么根本看不到这个工具（没注册）；文档与代码脱节，后续 v2.2 ask_user / v2.3 多步串联依赖的断点底座事实上不存在。
+- 原因：把从原项目照搬的实现记录当作本仓库的落地证明，只抄了结论、没接代码；确认若挂起 SSE 长连接还会被代理/断连掐断，必须走"存断点、结束本段、新请求续跑"的分段模型。
+- 现方案：`service/chat.py` 拆出 `_react`（ReAct 循环）+ `run_turn`（首段）+ `resume_turn`（续段），两者共用 session.lock；runner 注册 command 工具，遇非白名单 run_command → 构造 pending（kind/step/call_index/calls/tool_call_id/args）写入 session.pending(JSONB) + commit → yield ConfirmRequestEvent → return 结束本段（不挂连接）；resume_turn 以 tool_call_id + kind 校验回执（挡迟到/重发/串题），同意则执行、拒绝则回灌"用户拒绝执行该命令"，补上配对 tool 消息后从 call_index+1 继续 _react，绝不重跑已执行的 call；router 抽公共 `_sse_stream` 供 chat/resume 两条路共用心跳+断连关闭；有 pending 时发新消息报 400 不追加。白名单 `is_auto_approved` 用 shlex 分词 + 拒 shell 元字符 + 程序名精确匹配 + git 只读子命令 + find 危险参数，定位是减扰不是安全边界。新增 test_command.py（注入绕过）+ test_breakpoint.py（确认/同意/拒绝/串题/无断点/占用拦截）覆盖。

@@ -1,16 +1,32 @@
 import json
+import time
 from collections.abc import AsyncIterator
+from contextlib import aclosing
 
 import structlog
 from sqlalchemy.orm import Session as DbSession
 
-from common.event import ChunkEvent, DoneEvent, ErrorEvent, Event, ToolCallEvent
-from common.response import CODE_AGENT_INCOMPLETE, CODE_INTERNAL_ERROR, CODE_LLM_ERROR
+from common.event import (
+    ChunkEvent,
+    ConfirmRequestEvent,
+    DoneEvent,
+    ErrorEvent,
+    Event,
+    ToolCallEvent,
+)
+from common.response import (
+    CODE_AGENT_INCOMPLETE,
+    CODE_BAD_REQUEST,
+    CODE_INTERNAL_ERROR,
+    CODE_LLM_ERROR,
+)
 from config.setting import get_setting
 from llm.chat_stream import LLMError, chat_stream
 from service.runtime import RuntimeSession
 from store.session_store import SessionStore
 from tool import calls
+from tool.command import is_auto_approved
+from tool.command import register as register_command_tools
 from tool.file import register as register_file_tools
 from tool.registry import registry
 
@@ -19,6 +35,7 @@ logger = structlog.get_logger(__name__)
 # 工具注册:模块导入时执行一次。registry 是模块级单例,definitions() 给模型看、
 # execute() 按 name 分发,共用同一份注册表,不会出现"告诉模型有这工具但执行不到"。
 register_file_tools(registry)
+register_command_tools(registry)  # v2.1:run_command 也进注册表(确认在 runner 层做)
 
 
 def _to_api_tool_calls(tool_calls: list[dict]) -> list[dict]:
@@ -40,60 +57,78 @@ def _to_api_tool_calls(tool_calls: list[dict]) -> list[dict]:
     ]
 
 
-def _session_title(text:str)->str:
+def _session_title(text: str) -> str:
     """列表标题 = 第一条用户消息的截断(业界默认做法,ChatGPT 同款);
     取首行去空白,30 字符封顶(列宽 64,中文不会截半——Python 按字符切)"""
-    #TODO
-    #后续可以优化成触发压缩的时候、更新标题
     line = text.strip().splitlines()[0] if text.strip() else ""
     return line[:30]
 
 
-async def run_turn(db:DbSession,session:RuntimeSession,user_text:str,model:str | None = None) -> AsyncIterator[Event]:
-    """一次回合:追加用户消息 → ReAct 循环调 LLM/执行工具 → 落库回复;过程中 yield 事件
+def _load_pending(store: SessionStore, session: RuntimeSession) -> dict | None:
+    """从库读断点——库是唯一真相:进程重启/断线重连后内存快照已丢,
+    只有 session.pending(JSONB)还在。顺手同步内存镜像供 GET 会话列表展示。"""
+    row = store.get(session.session_id)
+    pending = row.pending if row is not None else None
+    session.pending = pending
+    return pending
 
-    db:      SQLAlchemy 会话(来自 get_db / SessionLocal);store 只 flush,commit 由本函数负责
-    session: 进程内存的运行时会话(lock / messages 快照在这,见 service/runtime.py)
-    model:   models.yaml 里的模型别名,None 用默认模型(每次请求自带,见 ChatRequest.model)
+
+def _save_pending(
+    store: SessionStore,
+    db: DbSession,
+    session: RuntimeSession,
+    pending: dict | None,
+) -> None:
+    """写断点:内存镜像 + 库,立即 commit(断点必须比本段流结束更持久)"""
+    session.pending = pending
+    store.save_pending(session.session_id, pending)
+    db.commit()
+
+
+def _rebuild_messages(store: SessionStore, session: RuntimeSession) -> None:
+    """从库重建上下文快照(库是唯一真相,快照回合结束作废)。
+    tool_calls 扁平格式转回 API 格式;tool_call_id 原样带回去。"""
+    session.messages = []
+    for m in store.list_messages(session.session_id):
+        msg = {"role": m.role, "content": m.content or ""}
+        if m.tool_calls:
+            msg["tool_calls"] = _to_api_tool_calls(m.tool_calls)
+        if m.tool_call_id:
+            msg["tool_call_id"] = m.tool_call_id
+        session.messages.append(msg)
+
+
+async def _react(
+    db: DbSession,
+    session: RuntimeSession,
+    model: str | None,
+    step_start: int = 1,
+    pending_calls: list[dict] | None = None,
+    call_start: int = 0,
+) -> AsyncIterator[Event]:
+    """ReAct 循环:调 LLM → 执行工具 → 回灌 → 再决策,直到结束或遇断点。
+
+    pending_calls/call_start 非空 = 从断点续跑:本步跳过 LLM 决策,直接从
+    call_start 继续执行剩下的 calls(plan-v2.md §2.7)。断点精确到第几个 call,
+    call_index 之前的工具结果已在库里,恢复时绝不会重跑。
     """
-    # MAX_STEPS 兜底:防止模型互相调工具无限循环,到顶强制收尾
+    store = SessionStore(db)
     max_steps = get_setting().agent_max_steps
-    async with session.lock: #同一会话协程级别异步串行:
-        store = SessionStore(db)
+    content = ""
+    turn_status = "max_steps"  # 默认按"未完成"处理,下面走到哪是哪
+    # 已落库 assistant(tool_calls) 但还没配对 tool 结果的 call id。
+    # 断流/异常时 finally 要给它们补占位,否则下次请求上下文里
+    # assistant 带 tool_calls 却没有对应 tool 消息 → 上游直接 400。
+    # set + discard:重复 id 幂等无害(remove 会抛 ValueError 把整轮打成错误态)。
+    unpaired: set[str] = set()
+    if pending_calls is not None:
+        unpaired = {c["id"] for c in pending_calls[call_start:]}
 
-        # 1. 用户消息先落库再调 LLM:LLM 挂了用户说过的话也不能丢(不回滚,见 plan §2.5)
-        store.append_message(model,session.session_id, role="user", content=user_text)
-        db.commit()
-
-        # 2. 从库重建本回合上下文快照(库是唯一真相,快照回合结束作废)
-        #    tool_calls 从扁平格式转回 API 格式;tool_call_id 原样带回去
-        session.messages = []
-        for m in store.list_messages(session.session_id):
-            msg = {"role": m.role, "content": m.content or ""}
-            if m.tool_calls:
-                msg["tool_calls"] = _to_api_tool_calls(m.tool_calls)
-            if m.tool_call_id:
-                msg["tool_call_id"] = m.tool_call_id
-            session.messages.append(msg)
-
-        # 3. 首轮给会话起标题(LLM 调用前落库,首轮 LLM 挂了标题也在)
-        if len(session.messages) == 1:
-            store.save_title(session.session_id, _session_title(user_text))
-            db.commit()
-
-        # 4. ReAct 循环:模型不调工具就结束;调了就执行、回灌、再调下一轮
-        #    收尾三态:done(模型给了纯文本)/ max_steps(步数用尽仍未完成)/ error(异常);
-        #    每条路都要给前端一个显式终态帧,不能让流默默断掉
-        content = ""
-        turn_status = "max_steps"  # 默认按"未完成"处理,下面走到哪是哪
-        # 已落库 assistant(tool_calls) 但还没配对 tool 结果的 call id。
-        # 断流(GeneratorExit)/异常时 finally 要给它们补占位,否则下次请求
-        # 上下文里 assistant 带 tool_calls 却没有对应 tool 消息 → 上游直接 400。
-        # 用 set + discard 而不是 list + remove:上游异常若让同一 id 出现两次,
-        # remove 第二次会抛 ValueError 把整轮打成错误态,discard 则幂等无害。
-        unpaired: set[str] = set()
-        try:
-            for step in range(1, max_steps + 1):
+    calls_list = pending_calls
+    i = call_start
+    try:
+        for step in range(step_start, max_steps + 1):
+            if calls_list is None:
                 # 一轮 LLM:收正文 + 按 index 攒 tool_calls 分片。
                 # finish_reason 是流末标记:若是 length,说明本轮被 max_tokens 截断,
                 # 不是正常完成——直接跳过工具阶段,由收尾把截断情况告知用户
@@ -113,13 +148,9 @@ async def run_turn(db:DbSession,session:RuntimeSession,user_text:str,model:str |
                         truncated = True  # 输出被 max_tokens 截断,不算正常完成
 
                 if truncated:
-                    # 输出被 max_tokens 截断:本轮没有完整结论,不能再往下走。
                     # 必须**在 parse 之前** break——被截断时模型常常正输出到 tool_call
-                    # 的 arguments JSON 中间('{"path": "abc'),此时 parse_tool_calls 会
-                    # 抛 JSONDecodeError,被外层 except 吞成 502 裸文本,用户看不到"截断"
-                    # 提示、半截正文也标成"已中断"。先判截断、再解析,顺序不能反。
-                    # 另外此时 assistant(tool_calls) 还没落库(在 parse 之后),直接 break
-                    # 不会留下残缺的 tool 调用历史。
+                    # 的 arguments JSON 中间,parse_tool_calls 会抛错被外层吞成 502 裸文本。
+                    # 此时 assistant(tool_calls) 还没落库,直接 break 不留残缺历史。
                     turn_status = "truncated"
                     break
 
@@ -132,8 +163,8 @@ async def run_turn(db:DbSession,session:RuntimeSession,user_text:str,model:str |
                 api_calls = _to_api_tool_calls(calls_list)
 
                 # assistant(tool_calls) 落库 + 进上下文;库里存扁平、上下文放 API 格式。
-                # 本步正文(模型调工具前说的话)必须一并落库,且落完立即清空 content,
-                # 否则多步下第 1 步的文本会粘到第 2 步前、前端看到的和服务端历史不一致
+                # 本步正文(模型调工具前说的话)必须一并落库,落完立即清空 content,
+                # 否则多步下第 1 步的文本会粘到第 2 步,历史和前端不一致。
                 store.append_message(
                     model, session.session_id, role="assistant",
                     content=content or None, tool_calls=calls_list,
@@ -143,137 +174,266 @@ async def run_turn(db:DbSession,session:RuntimeSession,user_text:str,model:str |
                     "tool_calls": api_calls,
                 })
                 content = ""
-                # 立即提交:后面任何工具炸了,模型的调用意图也已经落库,
-                # 不会跟着工具的失败一起被 rollback 掉
+                # 立即提交:后面任何工具炸了,模型的调用意图也已经落库
                 db.commit()
-
-                # 本步所有 call 先记为"待配对";每执行完一个就移除,
-                # 断流/异常时剩下的由 finally 补占位(plan-v2.md §2.5/2.7)
                 unpaired = {c["id"] for c in calls_list}
+                i = 0  # 新的一步,从第 0 个 call 开始
 
-                # 逐个执行工具 + 回灌 tool 消息(id 必须和 call 一一对应,否则 400)
-                # 工具执行失败是**业务结果**,不是异常流程:就地包装成错误文本回灌,
-                # 让模型自己看到、决定改参数重试;单个工具失败不影响其他工具执行
-                for c in calls_list:
-                    try:
-                        result = await registry.execute(
-                            c["name"],
-                            c["arguments"],
-                            context={"db": db, "session_id": session.session_id},
-                        )
-                        tool_content = str(result)
-                    except Exception as tool_err:  # noqa: BLE001 — 工具可能抛任意异常,一律当业务失败回灌
-                        logger.warning(
-                            "tool_exec_failed",
-                            session_id=session.session_id,
-                            tool=c["name"],
-                            args=c["arguments"],
-                            error=str(tool_err),
-                        )
-                        # 工具内部可能已经执行过 SQL(如 _record 的 flush),失败会让
-                        # PG 事务进入 aborted 状态,后续任何 SQL 都报 InFailedSqlTransaction。
-                        # 必须先 rollback 让 Session 恢复可用,这条工具的副作用(最近文件记录)
-                        # 丢弃是可接受的——它本来就没成功
-                        db.rollback()
-                        tool_content = f"工具执行失败: {tool_err!s}"
-                    # 不管成功还是失败,**必须**给每个 tool_call_id 塞一条 tool 消息
-                    # 否则模型下一轮会看到自己调了工具但结果凭空消失
-                    session.messages.append({
-                        "role": "tool",
-                        "tool_call_id": c["id"],
-                        "content": tool_content,
-                    })
-                    store.append_message(
-                        model, session.session_id, role="tool",
-                        content=tool_content, tool_call_id=c["id"],
-                    )
-                    # 每条 tool 消息单独提交:一条工具失败不会连累已成功的那些
-                    db.commit()
-                    unpaired.discard(c["id"])  # 已配对,不再需要占位(discard 幂等,重复 id 不炸)
-                    yield ToolCallEvent(
+            # 逐个执行本步的 tool_calls。用 while 而非 for:
+            # 断点续跑要从 call_start 继续,且执行中可能再次遇断点而提前 return。
+            while i < len(calls_list):
+                c = calls_list[i]
+
+                # ---- v2.1 断点拦截:run_command 非白名单 → 存断点 + 发确认 + 结束本段 ----
+                # 确认不挂起连接:断点落 session.pending(JSONB),用户回答后由新请求
+                # POST /api/chat/resume 续跑。白名单只读命令免确认(is_auto_approved)。
+                if c["name"] == "run_command" and not is_auto_approved(
+                    str(c["arguments"].get("cmd", ""))
+                ):
+                    pending = {
+                        "kind": "confirm",
+                        "step": step,
+                        "call_index": i,
+                        "calls": calls_list,  # 存整批 calls,恢复时直接从 call_index+1 续,不反解析历史
+                        "tool_call_id": c["id"],  # 关联键,兼作回执校验(迟到/重发/串题都靠它挡)
+                        "name": c["name"],
+                        "args": c["arguments"],
+                        "created_at": time.time(),
+                        "expires_at": None,  # confirm 永不超时(安全确认不能自动放行)
+                        "model": model,
+                    }
+                    _save_pending(store, db, session, pending)
+                    # 断点接管了当前及后续 call:不当成"中断丢结果"补占位,
+                    # resume 会按顺序补 tool 消息;这里清空避免 finally 抢先写占位。
+                    unpaired = set()
+                    yield ConfirmRequestEvent(
                         step=step,
-                        name=c["name"],
-                        args=c["arguments"],
-                        result=tool_content,
+                        tool_call_id=c["id"],
+                        cmd=str(c["arguments"].get("cmd", "")),
+                        cwd=str(c["arguments"].get("cwd", ".")),
                     )
-        except Exception as e:
-            turn_status = "error"  # except 里 yield 过 error 帧,末尾不再收尾
-            # 异常发生时事务可能已 abort,先 rollback 让 Session 恢复可用,
-            # 否则后续任何 SQL 都会报 InFailedSqlTransaction
-            db.rollback()
-            # 原始异常文本可能带 api_key/请求体片段,只进日志、绝不回灌 SSE。
-            # 上游 LLM 故障给 502 + 安全话术,其余内部错误给 500 + 兜底话术。
-            logger.error(
-                "react_turn_failed",
-                session_id=session.session_id,
-                model=model,
-                error=str(e),
-                exc_info=(type(e), e, e.__traceback__),
-            )
-            if isinstance(e, LLMError):
-                yield ErrorEvent(code=CODE_LLM_ERROR, message="大模型调用失败,请稍后重试")
-            else:
-                yield ErrorEvent(code=CODE_INTERNAL_ERROR, message="服务器内部错误")
-        finally:
-            # GeneratorExit(前端断流/aclose)不走 except Exception,所以未配对 call
-            # 的占位补在这里:否则历史里 assistant(tool_calls) 没有配对 tool 消息,
-            # 下次请求重建上下文时上游直接 400(plan-v2.md §2.5/2.7 一致性兜底)。
-            # 注意:GeneratorExit 是正常关闭信号,不要捕获它。
-            for cid in unpaired:
-                try:
-                    store.append_message(
-                        model, session.session_id, role="tool",
-                        content="（中断，未执行）", tool_call_id=cid,
-                    )
-                    db.commit()
-                except Exception as placeholder_err:  # noqa: BLE001
-                    logger.error("tool_placeholder_failed", tool_call_id=cid, error=str(placeholder_err))
-                    try:
-                        db.rollback()
-                    except Exception as rb_err:  # noqa: BLE001
-                        logger.error("placeholder_rollback_failed", error=str(rb_err))
+                    return  # 结束本段,不执行、不挂起连接
 
-            # 正常结束/截断/报错/步数耗尽四条路都要落已生成的正文(plan §2.5)。
-            # 这一步同样可能失败(事务已 abort / 连接断),必须自己兜底,
-            # 否则异常会从 finally 裸奔出去 — except 已结束,没有任何地方能接
-            if content:
-                if turn_status == "done":
-                    text = content
-                elif turn_status == "truncated":
-                    text = content + "\n\n（回复因长度上限被截断）"
-                else:
-                    text = content + "\n\n（回复已中断）"
+                # 普通工具(含白名单命令)直接执行;同步 handler 走线程池不卡事件循环。
+                # 工具失败是**业务结果**,就地包装成错误文本回灌,让模型自纠。
                 try:
-                    store.append_message(
-                        model, session.session_id, role="assistant", content=text
+                    result = await registry.execute(
+                        c["name"],
+                        c["arguments"],
+                        context={"db": db, "session_id": session.session_id},
                     )
-                    db.commit()
-                except Exception as final_err:
-                    logger.error(
-                        "final_persist_failed",
+                    tool_content = str(result)
+                except Exception as tool_err:  # noqa: BLE001 — 工具可能抛任意异常,一律当业务失败回灌
+                    logger.warning(
+                        "tool_exec_failed",
                         session_id=session.session_id,
-                        error=str(final_err),
-                        exc_info=(type(final_err), final_err, final_err.__traceback__),
+                        tool=c["name"],
+                        args=c["arguments"],
+                        error=str(tool_err),
                     )
-                    # rollback 恢复 Session 可用;这里再炸(如连接已断)就没救了,
-                    # 记一行日志后吞掉——finally 里不能有异常逃出去
-                    try:
-                        db.rollback()
-                    except Exception as rb_err:  # noqa: BLE001
-                        logger.error("final_rollback_failed", error=str(rb_err))
+                    # 工具内部可能已 flush SQL,失败让事务进入 aborted 状态,
+                    # 必须 rollback 恢复 Session 可用(最近文件记录丢失可接受)
+                    db.rollback()
+                    tool_content = f"工具执行失败: {tool_err!s}"
 
-        # 每条路都有显式终态帧,前端状态机不会停在"生成中":
-        #   done → 正常完成;truncated → 输出被 max_tokens 截断;
-        #   max_steps → 步数用尽未完成;error → except 已发过,这里不补
-        if turn_status == "done":
-            yield DoneEvent()
-        elif turn_status == "truncated":
-            yield ErrorEvent(
-                code=CODE_AGENT_INCOMPLETE,
-                message="回复被 max_tokens 截断,内容可能不完整,请换个说法或加大模型的 max_tokens 再试",
+                # 不管成功失败,**必须**给每个 tool_call_id 塞一条 tool 消息
+                session.messages.append({
+                    "role": "tool",
+                    "tool_call_id": c["id"],
+                    "content": tool_content,
+                })
+                store.append_message(
+                    model, session.session_id, role="tool",
+                    content=tool_content, tool_call_id=c["id"],
+                )
+                db.commit()  # 每条 tool 消息单独提交,一条失败不连累已成功的
+                unpaired.discard(c["id"])
+                yield ToolCallEvent(
+                    step=step, name=c["name"], args=c["arguments"], result=tool_content,
+                )
+                i += 1
+
+            # 本步跑完 → 下一轮重新决策
+            calls_list = None
+            i = 0
+            unpaired = set()
+    except Exception as e:
+        turn_status = "error"  # except 里 yield 过 error 帧,末尾不再收尾
+        db.rollback()  # 事务可能已 abort,先恢复 Session 可用
+        # 原始异常文本可能带 api_key/请求体片段,只进日志、绝不回灌 SSE
+        logger.error(
+            "react_turn_failed",
+            session_id=session.session_id,
+            model=model,
+            error=str(e),
+            exc_info=(type(e), e, e.__traceback__),
+        )
+        if isinstance(e, LLMError):
+            yield ErrorEvent(code=CODE_LLM_ERROR, message="大模型调用失败,请稍后重试")
+        else:
+            yield ErrorEvent(code=CODE_INTERNAL_ERROR, message="服务器内部错误")
+    finally:
+        # GeneratorExit(前端断流/aclose)不走 except Exception,所以未配对 call
+        # 的占位补在这里:否则历史里 assistant(tool_calls) 没有配对 tool 消息,
+        # 下次请求重建上下文时上游直接 400(plan-v2.md §2.5/2.7 一致性兜底)。
+        for cid in unpaired:
+            try:
+                store.append_message(
+                    model, session.session_id, role="tool",
+                    content="（中断，未执行）", tool_call_id=cid,
+                )
+                db.commit()
+            except Exception as placeholder_err:  # noqa: BLE001
+                logger.error("tool_placeholder_failed", tool_call_id=cid, error=str(placeholder_err))
+                try:
+                    db.rollback()
+                except Exception as rb_err:  # noqa: BLE001
+                    logger.error("placeholder_rollback_failed", error=str(rb_err))
+
+        # 正常结束/截断/报错/步数耗尽四条路都要落已生成的正文(plan §2.5)。
+        # 用户屏幕上看到的内容必须和历史一致;这里失败必须自己兜底,
+        # 否则异常会从 finally 裸奔出去(except 已结束,没人接)。
+        if content:
+            if turn_status == "done":
+                text = content
+            elif turn_status == "truncated":
+                text = content + "\n\n（回复因长度上限被截断）"
+            else:
+                text = content + "\n\n（回复已中断）"
+            try:
+                store.append_message(
+                    model, session.session_id, role="assistant", content=text
+                )
+                db.commit()
+            except Exception as final_err:
+                logger.error(
+                    "final_persist_failed",
+                    session_id=session.session_id,
+                    error=str(final_err),
+                    exc_info=(type(final_err), final_err, final_err.__traceback__),
+                )
+                try:
+                    db.rollback()
+                except Exception as rb_err:  # noqa: BLE001
+                    logger.error("final_rollback_failed", error=str(rb_err))
+
+    # 每条路都有显式终态帧,前端状态机不会停在"生成中"。注意:
+    # 断点路径走的是上面的 return,不会执行到这里(不误发 done)。
+    if turn_status == "done":
+        yield DoneEvent()
+    elif turn_status == "truncated":
+        yield ErrorEvent(
+            code=CODE_AGENT_INCOMPLETE,
+            message="回复被 max_tokens 截断,内容可能不完整,请换个说法或加大模型的 max_tokens 再试",
+        )
+    elif turn_status == "max_steps":
+        yield ErrorEvent(
+            code=CODE_AGENT_INCOMPLETE,
+            message=f"已达到最大对话步数({max_steps}步),任务未完成,请换个说法再试",
+        )
+
+
+async def run_turn(
+    db: DbSession, session: RuntimeSession, user_text: str, model: str | None = None
+) -> AsyncIterator[Event]:
+    """第一段:已有断点不许插新消息 → 追加用户消息 → 从库重建上下文 → _react"""
+    async with session.lock:  # 同一会话串行;与 resume_turn 共用这把锁
+        store = SessionStore(db)
+
+        # v2.1:上个断点没回答完,不许插新消息(plan §2.5)
+        if _load_pending(store, session) is not None:
+            yield ErrorEvent(code=CODE_BAD_REQUEST, message="还有待处理的确认/提问,请先回答")
+            return
+
+        # 用户消息先落库再调 LLM:LLM 挂了用户说过的话也不能丢
+        store.append_message(model, session.session_id, role="user", content=user_text)
+        db.commit()
+
+        _rebuild_messages(store, session)
+
+        # 首轮给会话起标题(LLM 调用前落库,首轮 LLM 挂了标题也在)
+        if len(session.messages) == 1:
+            store.save_title(session.session_id, _session_title(user_text))
+            db.commit()
+
+        async with aclosing(
+            _react(db, session, model, step_start=1)
+        ) as gen:
+            async for ev in gen:
+                yield ev
+
+
+async def resume_turn(
+    db: DbSession, session: RuntimeSession, answer: dict, model: str | None = None
+) -> AsyncIterator[Event]:
+    """后续段:从 session.pending 续跑。校验回执 → 清断点 → 补上那条 tool 结果
+    → 从 call_index+1 继续 _react(plan-v2.md §2.5 / §2.7)"""
+    async with session.lock:  # 与 run_turn 同一把锁:续跑期间不许别的请求插队
+        store = SessionStore(db)
+        pending = _load_pending(store, session)
+        if not pending:
+            yield ErrorEvent(code=CODE_BAD_REQUEST, message="没有待回答的断点")
+            return
+        # 关联键就是 tool_call_id:迟到/重发/串题都在这挡住
+        if (
+            answer.get("tool_call_id") != pending.get("tool_call_id")
+            or answer.get("kind") != pending.get("kind")
+        ):
+            yield ErrorEvent(code=CODE_BAD_REQUEST, message="断点不匹配（可能已回答或已过期）")
+            return
+
+        # 先清断点,再补结果:即使后续执行失败,断点也不会卡住用户
+        _save_pending(store, db, session, None)
+
+        # 断线重连后内存快照是空的,从库重建(含断点前已执行完的 tool 消息)
+        _rebuild_messages(store, session)
+
+        use_model = model or pending.get("model")
+        approved = bool(answer.get("approve"))
+        if approved:
+            try:
+                result = await registry.execute(
+                    pending["name"],
+                    pending["args"],
+                    context={"db": db, "session_id": session.session_id},
+                )
+                result_text = str(result)
+            except Exception as e:  # noqa: BLE001 — 工具失败当业务结果回灌
+                db.rollback()
+                logger.warning(
+                    "resume_tool_failed",
+                    session_id=session.session_id,
+                    tool=pending["name"],
+                    error=str(e),
+                )
+                result_text = f"工具执行失败: {e!s}"
+        else:
+            result_text = "用户拒绝执行该命令"
+
+        # 补上断点那条 call 的 tool 消息;id 必须和 pending 的 call 一致,否则 400
+        session.messages.append({
+            "role": "tool",
+            "tool_call_id": pending["tool_call_id"],
+            "content": result_text,
+        })
+        store.append_message(
+            use_model, session.session_id, role="tool",
+            content=result_text, tool_call_id=pending["tool_call_id"],
+        )
+        db.commit()
+        yield ToolCallEvent(
+            step=pending["step"], name=pending["name"],
+            args=pending["args"], result=result_text,
+        )
+
+        # 从 call_index+1 继续:之前的 call 结果已在库里,绝不重跑
+        async with aclosing(
+            _react(
+                db, session, use_model,
+                step_start=pending["step"],
+                pending_calls=pending["calls"],
+                call_start=pending["call_index"] + 1,
             )
-        elif turn_status == "max_steps":
-            yield ErrorEvent(
-                code=CODE_AGENT_INCOMPLETE,
-                message=f"已达到最大对话步数({max_steps}步),任务未完成,请换个说法再试",
-            )
+        ) as gen:
+            async for ev in gen:
+                yield ev

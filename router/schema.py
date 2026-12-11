@@ -18,6 +18,15 @@ class ChatRequest(BaseModel):
     model: str | None = Field(default=None, max_length=64)  # models.yaml 里的别名,None 用默认
 
 
+class ResumeRequest(BaseModel):
+    """断点续跑请求(confirm/ask_user 共用)。关联键是 tool_call_id,迟到/重发/串题靠它挡住。"""
+    session_id: str = Field(min_length=1, max_length=64)
+    tool_call_id: str = Field(min_length=1, max_length=64)
+    kind: str = Field(min_length=1, max_length=32)  # confirm | ask_user
+    approve: bool  # confirm: true 执行 / false 拒绝;ask_user 扩展时复用
+    model: str | None = Field(default=None, max_length=64)
+
+
 class SessionOut(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 

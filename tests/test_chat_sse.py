@@ -225,10 +225,14 @@ def test_disconnect_cancel_runs_runner_finally(monkeypatch):
     )
     monkeypatch.setattr(chat_router, "run_turn", slow_run_turn)
 
+    async def make_events(session):
+        async for ev in slow_run_turn(object(), session, "hi"):
+            yield ev
+
     async def drive():
-        req = SimpleNamespace(content="hi", session_id=None, model=None)
         got = 0
-        async for _ in chat_router._stream(req, object()):
+        # _sse_stream(session_id=None → 新建会话, make_events → 事件流)
+        async for _ in chat_router._sse_stream(None, make_events, object()):
             got += 1
             if got == 2:  # session 帧 + 一个 chunk 帧后,模拟客户端断连
                 break
