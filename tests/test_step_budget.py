@@ -1,18 +1,21 @@
-# tests/test_step_budget.py — 步数上限与空转检测(「循环 6 次就不行」那两处缺陷)
+# tests/test_step_budget.py — 终止条件:不限步数,靠「有没有进展」收尾
 #
-# 原来 agent_max_steps=6 且触顶提示是「请换个说法再试」。后果:模型读错路径、
-# 试错几次就撞顶,正常任务被判死;用户还被告知要换个说法,而实际语义是「继续」
-# (每回合都从库里重建上下文,发继续就是接着做)。这里锁三件事:
-#   1. 默认上限够正常任务跑完(>= 20),不再是一个试错就撞的数字;
-#   2. 触顶提示必须引导「继续」,不能引导重述需求;
-#   3. 真正的死循环防护是「同名同参连续重复」,命中就停,且剩下的 call 仍有占位。
+# 演进:agent_max_steps 从 6 改到 25,再改到 None(默认不设上限)。理由是对齐
+# DSH 的 agent loop(dsh-agent-loop 的 Config 里只有 maxParallelToolCalls),
+# 次数根本不是「有没有进展」的代理指标:6 步时代模型读错几次路径就撞顶,
+# 而且触顶文案「请换个说法再试」还让它重跑。现在锁三件事:
+#   1. 默认不设上限(agent_max_steps=None),跑十几步也能正常收尾;
+#   2. 真正的终止判据是进展/资源:同名同参重复、连续几步工具全失败、
+#      上下文预算(没有压缩时窗口就是硬边界);
+#   3. 显式配了上限时,触顶提示必须引导「继续」而不是重述需求。
 import asyncio
 import json
 from types import SimpleNamespace
 
 import service.chat as chat_service
-from common.event import ErrorEvent, ToolCallEvent
+from common.event import DoneEvent, ErrorEvent, ToolCallEvent
 from config.setting import get_setting
+from llm.usage import TokenUsage
 from service.runtime import RuntimeSession
 
 
@@ -85,11 +88,13 @@ def _collect(agen):
     return asyncio.run(drive())
 
 
-def test_default_step_budget_lets_normal_task_finish():
-    """6 步是「读错三次路径就死」的量级,不该再是默认值"""
+def test_no_step_cap_by_default():
+    """步数上限默认关闭:终止靠进展判据,不靠「跑够几步就停」"""
     s = get_setting()
-    assert s.agent_max_steps >= 20
+    assert s.agent_max_steps is None
     assert s.agent_repeat_limit == 3
+    assert s.agent_max_failed_steps == 3
+    assert 0 < s.agent_context_budget < 1
 
 
 def test_identical_tool_calls_stop_after_repeat_limit(monkeypatch):
@@ -157,3 +162,87 @@ def test_max_steps_message_tells_user_to_continue(monkeypatch):
     errs = [e for e in events if isinstance(e, ErrorEvent)]
     assert len(errs) == 1
     assert '2 步' in errs[0].message and '继续' in errs[0].message
+
+def test_loop_keeps_going_past_any_small_budget(monkeypatch):
+    """12 步(远超旧的 6/25 量级)也能一路跑完——没有上限就没有「突然被判死」"""
+    executed = []
+    store, db = _env(monkeypatch, executed)
+    calls = {'n': 0}
+
+    async def fake_stream(messages, model=None, tools=None, on_usage=None, system_suffix=None):
+        calls['n'] += 1
+        if calls['n'] <= 12:
+            yield (SimpleNamespace(content='', tool_calls=[
+                _tool_call('list_dir', {'path': f'./d{calls["n"]}'}, f'call_{calls["n"]}')
+            ]), 'tool_calls')
+        else:
+            yield (SimpleNamespace(content='目录我都看完了', tool_calls=None), 'stop')
+
+    monkeypatch.setattr(chat_service, 'chat_stream', fake_stream)
+
+    events = _collect(chat_service.run_turn(db, RuntimeSession('s-long'), '把目录都看一遍'))
+
+    assert len(executed) == 12
+    assert not [e for e in events if isinstance(e, ErrorEvent)]
+    assert isinstance(events[-1], DoneEvent)
+    assert [m.role for m in store.messages].count('tool') == 12
+
+
+def test_context_budget_stops_before_another_round(monkeypatch):
+    """没有压缩时上下文窗口是硬边界:快满了就停,不要把超长 prompt 送去撞 400"""
+    executed = []
+    _store, db = _env(monkeypatch, executed)
+    mcfg = get_setting().get_model(None)
+    monkeypatch.setattr(mcfg, 'context_window', 1000)
+    monkeypatch.setattr(get_setting(), 'agent_context_budget', 0.9)
+    calls = {'n': 0}
+
+    async def fake_stream(messages, model=None, tools=None, on_usage=None, system_suffix=None):
+        calls['n'] += 1
+        if on_usage:  # 真流会在末帧回调,这里模拟「这一次 prompt 已经很大」
+            on_usage(mcfg.name, TokenUsage(prompt=950, cached=0, completion=10, total=960), 20.0)
+        yield (SimpleNamespace(content='', tool_calls=[
+            _tool_call('list_dir', {'path': f'./d{calls["n"]}'}, f'call_{calls["n"]}')
+        ]), 'tool_calls')
+
+    monkeypatch.setattr(chat_service, 'chat_stream', fake_stream)
+
+    events = _collect(chat_service.run_turn(db, RuntimeSession('s-ctx'), '看目录'))
+
+    assert len(executed) == 1  # 第二步没开跑就被预算拦下
+    errs = [e for e in events if isinstance(e, ErrorEvent)]
+    assert len(errs) == 1
+    assert '上下文' in errs[0].message and '950/1000' in errs[0].message
+    # 提示词必须指向「新会话」:上下文满了回「继续」救不回来
+    assert '新开一个会话' in errs[0].message
+
+
+def test_consecutive_tool_failures_stop_the_loop(monkeypatch):
+    """连着三步工具全失败 = 拿不到新信息还在硬试,该停下交回给人"""
+    executed = []
+    store = FakeStore()
+    monkeypatch.setattr(chat_service, 'SessionStore', lambda db: store)
+
+    async def boom(name, arguments, context=None):
+        executed.append(name)
+        raise RuntimeError('磁盘满了')
+
+    monkeypatch.setattr(chat_service.registry, 'execute', boom)
+    calls = {'n': 0}
+
+    async def fake_stream(messages, model=None, tools=None, on_usage=None, system_suffix=None):
+        calls['n'] += 1
+        yield (SimpleNamespace(content='', tool_calls=[
+            _tool_call('write_file', {'path': f'./f{calls["n"]}.txt', 'content': 'x'}, f'call_{calls["n"]}')
+        ]), 'tool_calls')
+
+    monkeypatch.setattr(chat_service, 'chat_stream', fake_stream)
+
+    events = _collect(chat_service.run_turn(FakeDb(), RuntimeSession('s-fail'), '写文件'))
+
+    assert len(executed) == 3  # agent_max_failed_steps 默认 3
+    errs = [e for e in events if isinstance(e, ErrorEvent)]
+    assert len(errs) == 1 and '连续 3 步工具调用全部失败' in errs[0].message
+    # 失败也得配对:历史里不能出现 assistant(tool_calls) 没有 tool 消息
+    roles = [m.role for m in store.messages]
+    assert roles.count('assistant') == 3 and roles.count('tool') == 3

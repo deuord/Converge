@@ -32,7 +32,7 @@ ask_user 不等超时,用例里预置回答(tasks.jsonl 每条带 "answers",runn
 ② token 预算:每步算累计 token,逼近上限先精简再喂
 ③ 循环检测:连续重复调用同一工具 → 提示换策略 / 中止（2026-12-13 已提前做掉,见 `plan-v2.md` #12 的 `agent_repeat_limit`）
 ④ 分层压缩:上下文超预算时,对早期历史做摘要压缩,近期保留原文
-⑤ 放开 max_steps:以上就位后,把 agent_max_steps 从 6 放开（2026-12-13 已提前做掉,默认 25,见 `plan-v2.md` #12;剩下的真正缺口是 ① 的 token 预算与 ④ 的分层压缩）
+⑤ 放开 max_steps:以上就位后,把 agent_max_steps 从 6 放开（2026-12-13 已提前做掉并再进一步:默认 `None` 即不设上限,终止条件换成空转/连续失败/上下文预算,见 `plan-v2.md` #13;这条的真正缺口只剩 ④ 的分层压缩——没有压缩,`agent_context_budget` 就只能「停下并让用户换会话」而不是「压一压继续跑」）
 RAG(检索增强,v4.2)
 文档入库:切块(chunk)→ embedding → 存向量库
 检索:query 向量化 → 相似度检索 top-k → 拼进 prompt

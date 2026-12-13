@@ -14,7 +14,7 @@
 
 | 项 | 状态 |
 | --- | --- |
-| 测试 | ✅ pytest 22 个文件 / 170 个用例（SSE 帧序、断点续跑、命令白名单、工具沙箱、**文件工具真实读写**、**SDK 层流式 usage 归一**、**工具执行与消息配对**、观测联动、token 账本、缓存/峰谷计价（含 exclude 式高峰窗口）、会话用量聚合、**四档权限矩阵**、**会话工作区隔离**、**步数上限与空转检测**、API 契约）；2026-12-13 复跑 170 passed（9.8s），**行覆盖率 94%**（`make cov`，pytest-cov 已进 dev 依赖）；剩余未覆盖主要是 SSE 心跳/断连收尾、resume 的少数分支和若干防御性 except；⚠️ 仍未覆盖「流式响应下 `Depends(get_db)` 的生命周期」——TestClient 会缓冲整个 body，测不出中途断开 |
+| 测试 | ✅ pytest 22 个文件 / 173 个用例（SSE 帧序、断点续跑、命令白名单、工具沙箱、**文件工具真实读写**、**SDK 层流式 usage 归一**、**工具执行与消息配对**、观测联动、token 账本、缓存/峰谷计价（含 exclude 式高峰窗口）、会话用量聚合、**四档权限矩阵**、**会话工作区隔离**、**终止条件（无步数上限 / 空转 / 连续失败 / 上下文预算）**、API 契约）；2026-12-13 复跑 173 passed（11.6s），**行覆盖率 94%**（`make cov`，pytest-cov 已进 dev 依赖）；剩余未覆盖主要是 SSE 心跳/断连收尾、resume 的少数分支和若干防御性 except；⚠️ 仍未覆盖「流式响应下 `Depends(get_db)` 的生命周期」——TestClient 会缓冲整个 body，测不出中途断开 |
 | 代码质量 | ✅ ruff（lint + format）+ pre-commit；⚠️ 未接 mypy（`plan-common` 里写的 ruff+mypy 只兑现了一半） |
 | CI | ❌ 无 `.github/workflows`（随 P0-4 一起做） |
 | 容器化 | ⚠️ 只有 postgres 的 compose；无应用 Dockerfile、无公网地址 |
@@ -26,7 +26,7 @@
 | 能力 | 状态 | 位置 |
 | --- | --- | --- |
 | 对话基座：多轮 / 流式 / session 持久化 | ✅ 已实现 | `service/` · `router/sse.py` |
-| ReAct 循环：多步决策 + `max_steps=25` 兜底 + 工具结果回灌 | ✅ 已实现；步数上限只是兜底（原来 6 步，读错几次路径就撞顶，正常试错被判死），真正的死循环防护是 `agent_repeat_limit=3` 的「同名同参连续重复」检测；触顶提示引导「继续」（每回合从库重建上下文，继续就是接着做，已完成的步骤不重跑） | `service/chat.py` 的 `_react` / `run_turn` |
+| ReAct 循环：多步决策 + 工具结果回灌 + **不设步数上限** | ✅ 已实现；`agent_max_steps` 默认 `None`（对齐 DSH 的 agent loop，它的 Config 里只有 `maxParallelToolCalls`）。终止条件是**进展/资源**而不是次数：① 模型不再请求工具 ② 用户取消（前端停止键 → abort SSE）③ LLM 连续失败 ④ 同名同参连续 3 次（空转）⑤ 连续 3 步工具全失败 ⑥ 上下文占满 90% 窗口（没有压缩时的硬边界）。次数当安全阀会把需要试错的正常任务砍掉——6 步时代读错几次路径就撞顶 | `service/chat.py` 的 `_react` / `run_turn` |
 | 工具：5 个文件工具 + `run_command` + `ask_user` | ✅ 7 个 | `tool/file.py` · `tool/command.py` · `tool/ask_user.py` |
 | 流式 tool_calls 分片归并 | ✅ 按 index 归并、流末解析 | `tool/calls.py` |
 | 前端：流式渲染 + 断点回答 UI + resume + 断线恢复 | ✅ 已实现 | 独立仓库 `converge-web` |
@@ -142,7 +142,7 @@
 | 文档 | 只回答什么 | 实现记录 | 状态 |
 | --- | --- | --- | --- |
 | [plan-v1.md](plan-v1.md) | 对话基座怎么搭起来的 | **13 条**（#01–#13）：审计字段七件套、`Identity(always=True)`、SSE 首帧带 session_id、传输无关 runner、client 按 event loop 复用（含 WS→SSE 选型复盘）、空闲心跳 | ✅ 已实现，只增不改 |
-| [plan-v2.md](plan-v2.md) | ReAct 与工具怎么落地的 | **12 条**（#1–#12）：工具失败回灌、`max_steps` 显式终态帧、异常 rollback 兜底、中间 assistant 正文不落库、`finish_reason` 截断被当正常完成、同步 IO 卡事件循环、断点存库分段续跑、`ask_user` 去超时、观测埋点 + `/metrics`、修正 #9 的 usage 漏账、**四档权限 + 会话工作区**、**步数上限放宽 + 空转检测** | ✅ 已实现，只增不改 |
+| [plan-v2.md](plan-v2.md) | ReAct 与工具怎么落地的 | **13 条**（#1–#13）：工具失败回灌、`max_steps` 显式终态帧、异常 rollback 兜底、中间 assistant 正文不落库、`finish_reason` 截断被当正常完成、同步 IO 卡事件循环、断点存库分段续跑、`ask_user` 去超时、观测埋点 + `/metrics`、修正 #9 的 usage 漏账、**四档权限 + 会话工作区**、**步数上限放宽 + 空转检测**、**干脆去掉步数上限：终止条件换成进展/资源** | ✅ 已实现，只增不改 |
 | [plan-v3.md](plan-v3.md) | 文档工具为什么缩编 | 0（未开始） | ⏸ 缩编 −70%，只剩 `move_file`/`make_dir`（P1-5） |
 | [plan-v4.md](plan-v4.md) | Eval 与 RAG 怎么拆进 P0 | 0（未开始） | ⬆ 已并入 P0-2 / P0-3 / P1-4 |
 | [plan-v5.md](plan-v5.md) | 桌面壳为什么暂缓 | 0（未开始） | ⏸ 暂缓，不进主线 |

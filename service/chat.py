@@ -167,15 +167,21 @@ async def _react(
     # 每回合现读一次权限模式:用户可能刚在界面上切了档,不能缓存
     mode = _session_mode(store, session.session_id)
     system_suffix = _permission_hint(mode, session.session_id)
-    max_steps = get_setting().agent_max_steps
+    max_steps = get_setting().agent_max_steps  # None = 不设上限(默认)
     repeat_limit = get_setting().agent_repeat_limit
+    max_failed_steps = get_setting().agent_max_failed_steps
+    context_budget = get_setting().agent_context_budget
     recent_sigs: list[str] = []  # 本回合已执行工具的指纹,用来识别空转
+    last_prompt_tokens = 0  # 最近一次 LLM 调用的 prompt 大小,用来看上下文预算
+    failed_streak = 0  # 连续几步工具全失败
+    step_ok = 0  # 本步成功次数,每步开头归零
+    step_fail = 0  # 本步失败次数(含被拒/抛异常)
     started = now_monotonic()  # v2.4 观测:回合耗时
     tool_calls_ok = 0
     tool_calls_fail = 0
     steps_used = 0
     content = ""
-    turn_status = "max_steps"  # 默认按"未完成"处理,下面走到哪是哪
+    turn_status = "unfinished"  # 默认按"未完成"处理,下面走到哪是哪
     # 已落库 assistant(tool_calls) 但还没配对 tool 结果的 call id。
     # 断流/异常时 finally 要给它们补占位,否则下次请求上下文里
     # assistant 带 tool_calls 却没有对应 tool 消息 → 上游直接 400。
@@ -189,9 +195,30 @@ async def _react(
     # 本轮 LLM 的用量回调收在这里。定义在循环外:lambda 捕获循环内变量会晚绑定
     # (ruff B023),下一轮把上一轮的账记成本轮。
     usage_rows: list[tuple] = []
+    # 上下文窗口提前取一次:循环里要用它算预算,收尾时还要用它写提示语
+    context_window = get_setting().get_model(model).context_window
+    step = step_start - 1
     try:
-        for step in range(step_start, max_steps + 1):
+        while True:
+            step += 1
+            # 只有在显式配置了 agent_max_steps 时才有这条退出路径(默认 None)
+            if max_steps is not None and step > max_steps:
+                turn_status = "max_steps"
+                break
             if calls_list is None:
+                # 上下文预算:没有压缩时窗口就是真上限。宁可在这里停下并说清楚,
+                # 也不要拿一个超长 prompt 去撞上游 400(那种错误对用户毫无信息量)。
+                if context_window and last_prompt_tokens / context_window >= context_budget:
+                    turn_status = "context_full"
+                    log_event(
+                        "turn_context_budget_exhausted",
+                        session_id=session.session_id,
+                        prompt_tokens=last_prompt_tokens,
+                        context_window=context_window,
+                    )
+                    break
+                step_ok = 0
+                step_fail = 0
                 # 一轮 LLM:收正文 + 按 index 攒 tool_calls 分片。
                 # finish_reason 是流末标记:若是 length,说明本轮被 max_tokens 截断,
                 # 不是正常完成——直接跳过工具阶段,由收尾把截断情况告知用户
@@ -236,6 +263,11 @@ async def _react(
                     # 此时 assistant(tool_calls) 还没落库,直接 break 不留残缺历史。
                     turn_status = "truncated"
                     break
+
+                # 最近一次 prompt 多大:上下文预算的输入。收 usage 时才准,
+                # 所以放在流结束后而不是调用前。
+                if usage_rows:
+                    last_prompt_tokens = usage_rows[-1][1].prompt
 
                 # 流末才 json.loads,拿到完整的扁平 calls
                 calls_list = calls.parse_tool_calls(buf)
@@ -354,6 +386,7 @@ async def _react(
                     # 拒绝也是**业务结果**:照常回灌给模型(它据此换个做法),不弹确认、不重试。
                     # 只读模式下模型想写文件就走这条路,而不是把整轮打成 500。
                     tool_calls_fail += 1
+                    step_fail += 1
                     log_event("tool_denied", tool=c["name"], reason=decision.reason)
                     tool_content = f"工具调用被拒绝:{decision.reason}"
                 else:
@@ -372,9 +405,11 @@ async def _react(
                         )
                         tool_content = str(result)
                         tool_calls_ok += 1
+                        step_ok += 1
                         log_event("tool_call", tool=c["name"], ok=True)
                     except Exception as tool_err:  # noqa: BLE001 — 工具可能抛任意异常,一律当业务失败回灌
                         tool_calls_fail += 1
+                        step_fail += 1
                         log_event("tool_call", tool=c["name"], ok=False)
                         logger.warning(
                             "tool_exec_failed",
@@ -431,6 +466,23 @@ async def _react(
 
             if turn_status == "loop_detected":
                 break  # 跳出 step 循环;本批剩余 call 由 finally 补占位,不重跑
+
+            # ---- 进展判据之二:连续几步「工具全失败」= 模型在原地撞墙 ----
+            # 和步数无关:失败一步不稀奇(路径写错、只读模式被拒),连着三步一次都没成,
+            # 说明它拿不到新信息、只是换个姿势重试,该由人接手而不是继续烧 token。
+            if step_fail and not step_ok:
+                failed_streak += 1
+                log_event(
+                    "turn_failed_streak",
+                    session_id=session.session_id,
+                    step=step,
+                    streak=failed_streak,
+                )
+                if failed_streak >= max_failed_steps:
+                    turn_status = "tool_failures"
+                    break
+            else:
+                failed_streak = 0
 
             # 本步跑完 → 下一轮重新决策
             calls_list = None
@@ -536,6 +588,26 @@ async def _react(
                 "已停下避免空转。可以直接告诉我下一步做什么,或换个问法"
             ),
         )
+    elif turn_status == "context_full":
+        # 没有压缩(v4 的分层压缩还没做),窗口就是硬边界——所以这里不能
+        # 让用户「回复继续」(再继续只会撞上游 400),要说清楚换会话接着做。
+        yield ErrorEvent(
+            code=CODE_AGENT_INCOMPLETE,
+            message=(
+                f"这一轮已经吃掉约 {context_budget:.0%} 的上下文"
+                f"({last_prompt_tokens}/{context_window} tokens),再往下跑会挤掉前面的历史。"
+                "新开一个会话接着做效果更好,或者告诉我先做哪一步"
+            ),
+        )
+    elif turn_status == "tool_failures":
+        # 有进展才继续;一直失败说明模型手里的信息/权限不足以完成,交回给用户。
+        yield ErrorEvent(
+            code=CODE_AGENT_INCOMPLETE,
+            message=(
+                f"连续 {max_failed_steps} 步工具调用全部失败(可能是被权限拒绝、路径不对或命令不可用),"
+                "我先停下了。把报错贴给我,或者告诉我换条路"
+            ),
+        )
     elif turn_status == "max_steps":
         # 每回合都从库里重建上下文,所以「继续」就是接着做,已完成的步骤不会重跑。
         # 提示语必须说清楚这一点,否则用户以为输了、从头再来一遍。
@@ -545,6 +617,14 @@ async def _react(
                 f"本回合已跑满 {max_steps} 步还没收尾。回复「继续」我就接着做,"
                 "已完成的步骤不会重跑"
             ),
+        )
+    elif turn_status == "error":
+        pass  # except 分支已经发过 error 帧,这里不重复发
+    else:
+        # 兜底:每条路都该有结论,别让前端停在「生成中」
+        yield ErrorEvent(
+            code=CODE_AGENT_INCOMPLETE,
+            message="回合结束了但没有明确结论,请重试或换个说法",
         )
 
 

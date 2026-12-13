@@ -111,11 +111,21 @@ class Setting(BaseSettings):
     log_level: str = "INFO"  # DEBUG / INFO / WARNING / ERROR
     # env 里的值(如 AGENT_MAX_STEPS)可覆写字段;extra="ignore" 忽略无关环境变量
     model_config = SettingsConfigDict(extra="ignore")
-    # 单回合的步数安全阀(不是性能参数):每步 = 一次 LLM 决策 + 一批工具调用。
-    # 6 太小——模型读错路径、试错几次就撞顶,正常任务也被判死(DSH 的循环根本不设
-    # 步数上限,靠「模型不再请求工具」终止)。真正的死循环防护见 agent_repeat_limit,
-    # 这个上限只兜「模型永远不收敛」的病态情况,正常任务不该碰到它。
-    agent_max_steps: int = 25
+    # 单回合的步数上限:None = 不设上限(默认)。
+    # 终止条件对齐业界 agent loop(DSH 的 dsh-agent-loop 的 Config 里只有
+    # maxParallelToolCalls,根本没有步数上限):① 模型不再请求工具 ② 用户取消
+    # ③ LLM 连续失败。次数不是「有没有进展」的代理指标,用它当安全阀会先把
+    # 需要试错的正常任务砍掉(6 步时代,读错几次路径就撞顶)。
+    # 真正兜死循环的是 agent_repeat_limit(同名同参重复)、agent_max_failed_steps
+    # (连续几步全失败)和 agent_context_budget(上下文预算,没有压缩时的硬边界)。
+    # 想设成本护栏就配数字;配了之后触顶提示会引导「继续」而不是重跑。
+    agent_max_steps: int | None = None
+    # 连续多少步「工具全部失败」就停:模型拿不到任何新信息还在硬试,该由人接手。
+    agent_max_failed_steps: int = 3
+    # 上下文预算:最近一次 prompt 占 context_window 的比例超过它就不再开新一步。
+    # 这里没有做压缩(v4 的分层压缩还没做),所以窗口就是真上限——
+    # 与其撞上游 400 context length,不如停在这里并把话说清楚。
+    agent_context_budget: float = 0.9
     # 连续同名同参重复调用达到这个次数就判为空转,提前收尾。
     # 读文件试错不在其中(参数不同),只有反复读同一文件同一段才会被拦。
     agent_repeat_limit: int = 3
