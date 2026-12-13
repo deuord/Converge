@@ -517,3 +517,10 @@ ask_user 超时：Agent 提问后不操作 → 5 分钟超时 → Agent 收到 t
 - 后果：ReAct 多步出问题无法从日志量化每步耗时/成败与 token 成本；ask_user 无系统级防滥用约束（模型可能挤牙膏式追问）；v2 阶段无终端交互方式，只能靠 curl + 手工拼 SSE。
 - 原因：v2.0～v2.3 优先跑通 ReAct/断点主链，收尾项一直挂在清单上没落地。
 - 现方案：新增 `common/obs.py`（structlog JSON 日志 + 线程安全内存计数，遵循"不手写 metrics.jsonl"约定，plan-v1 §1.3），在 llm/chat_stream（延迟/token）、service/chat 的 _react（回合状态/步数/tool 成败/耗时）、断点创建与 resume（等待时长/回答分布）三处埋点；新增 `router/metrics.py` 的 GET /api/metrics 聚合端点（事件计数 + 累计量 + derived 均值）；llm/chat_stream 幂等注入系统提示（调用方已放 system 则不覆盖，引导先查再问、最多 2-3 问、连续失败 2 次再求助）；新增 `cli.py` 一问一答终端交互（run_turn/resume_turn 直接驱动，confirm/ask_user 就地 input，无超时）。新增 test_obs / test_llm_prompt 覆盖真计数与幂等注入。
+
+### 10. 修正 #9：usage 只在"空 choices 帧"里收，DeepSeek 的账整条丢掉
+
+- 原方案（#9）：`include_usage=True`，在末尾空 choices 的 chunk 里读 `chunk.usage`。
+- 后果：2026-12-13 前端输入框底部的用量状态条冻在第一轮（「5 轮 · 1 步 · 1.1K tok」），`llm_call` 表只留下首轮 mimo 的一行；之后用 DeepSeek 的轮次零账，步数/token/缓存命中率/上下文占比全部停在旧值。轮次来自 message 表所以照涨，看上去像"前端不刷新"，实际是采集层漏账。漏掉的轮次无法事后补回（usage 当时没写入任何地方）。
+- 原因：usage 挂在哪一帧是供应商实现细节。OpenAI 挂在末尾空 choices 帧；DeepSeek 挂在最后一帧（choices 非空、finish_reason=stop 的同时带 usage，2026-12 实测第 43 帧：`prompt_tokens 35 / completion_tokens 42 / total_tokens 77 / prompt_cache_hit_tokens 0`）。只认前一种形状就把后一种静默丢弃，而 usage=None 时 `on_usage` 不回调——"不写假账"的设计让漏账也变得无声。
+- 现方案：`llm/chat_stream.py` 把 usage 采集提到 yield 之前、无条件执行——`if getattr(chunk, "usage", None) is not None:` 先归一 + `log_event` + `add_metric`，再 `if not chunk.choices: continue` / `yield choice.delta, choice.finish_reason`。证据：`tests/test_llm_stream_usage.py::test_usage_riding_on_choices_chunk_is_not_lost`（假流复现 DeepSeek 形状，断言回调 1 次、`finish_reason` 仍透传）；真机调一次 DeepSeek-V4.1-Flash-1017，`GET /api/v1/sessions/f5086d6582c7/usage` → steps 1、prompt 1223、cached 1024、命中率 0.8373。

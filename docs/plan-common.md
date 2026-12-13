@@ -25,9 +25,9 @@ LLM 重试策略(llm/chat_stream.py 层,自动):
   - 指数退避:SDK 默认 0.5s 起指数增长、8s 封顶(规划 1s/2s/4s 是同一思路,SDK 节奏不可配置);max_retries=3
   - 每次重试 obs.log_event("llm_retry", attempt=n, status=code),可观测(v2.0 接入)
 
-token 计数:OpenAI 协议流式默认不回 usage,要带 stream_options={"include_usage": True},末尾 chunk 里取(DeepSeek 兼容)
+token 计数:OpenAI 协议流式默认不回 usage,要带 stream_options={"include_usage": True};但 usage 落在哪一帧由供应商决定 —— OpenAI 在末尾一帧(choices 为空),DeepSeek 在最后一帧 finish_reason=stop 的同时带上。**先无条件收 usage,再决定这帧要不要 yield**(2026-12-13 踩到:只在空 choices 分支收,DeepSeek 的账整条丢掉,前端用量状态条冻在第一轮)
 
-> **2026-12 现状（P0-1 已完成）**：`include_usage` 已打开，末帧 usage 已接住 —— `llm/chat_stream.py` 在末尾空 choices chunk 里记
+> **2026-12 现状（P0-1 已完成）**：`include_usage` 已打开，usage 两种形状都已接住（采集提到 yield 之前，不依赖 choices 是否为空）—— `llm/chat_stream.py` 记
 > `log_event("llm_usage", prompt/completion/total_tokens)` + `add_metric("llm_tokens_total")`，`finally` 里算延迟。
 > 落库走 `on_usage` 回调交给 service 层（LLM 层不 import store，保持分层；async 生成器的 return 值 `async for` 拿不到）。
 > `llm_call` 表一行一次调用，`GET /api/metrics/usage` 出 today / by_model / by_day + 成本；

@@ -156,24 +156,25 @@ async def chat_stream(messages, model=None, tools=None, on_usage=None):
     # 模块级缓存复用,进程退出时由 main.py lifespan shutdown 统一回收)。
     try:
         async for chunk in stream:
+            # usage 挂在哪一帧由供应商决定:OpenAI 在末尾一帧(choices 为空);
+            # DeepSeek 在最后一帧 finish_reason=stop 的同时带 usage。
+            # 所以先无条件收 usage,再决定这一帧要不要 yield——只在"choices 为空"
+            # 分支里收,DeepSeek 的账会整条丢掉(账本少一行,状态条冻在第一轮)。
+            if getattr(chunk, "usage", None) is not None:
+                # 归一成 TokenUsage:缓存命中字段各家名字不同,见 llm/usage.py
+                usage = from_sdk_usage(chunk.usage)
+                usage_total = usage.total
+                log_event(
+                    "llm_usage",
+                    model=mcfg.name,
+                    prompt_tokens=usage.prompt,
+                    cached_tokens=usage.cached,
+                    completion_tokens=usage.completion,
+                    total_tokens=usage.total,
+                    cache_hit_rate=usage.cache_hit_rate,
+                )
+                add_metric("llm_tokens_total", usage.total)
             if not chunk.choices:
-                # 末尾空 choices 的 chunk 带 usage(include_usage=True 才有)。
-                # 之前直接 continue 丢掉了——token 用量是计费/观测的关键数据,
-                # 这里至少记进日志,将来接 metrics(plan §1.6)也有出口。
-                if getattr(chunk, "usage", None) is not None:
-                    # 归一成 TokenUsage:缓存命中字段各家名字不同,见 llm/usage.py
-                    usage = from_sdk_usage(chunk.usage)
-                    usage_total = usage.total
-                    log_event(
-                        "llm_usage",
-                        model=mcfg.name,
-                        prompt_tokens=usage.prompt,
-                        cached_tokens=usage.cached,
-                        completion_tokens=usage.completion,
-                        total_tokens=usage.total,
-                        cache_hit_rate=usage.cache_hit_rate,
-                    )
-                    add_metric("llm_tokens_total", usage.total)
                 continue
             choice = chunk.choices[0]
             yield choice.delta, choice.finish_reason

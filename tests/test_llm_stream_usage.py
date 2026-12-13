@@ -161,6 +161,35 @@ def test_no_usage_chunk_means_no_on_usage(monkeypatch):
     assert seen == []
 
 
+def test_usage_riding_on_choices_chunk_is_not_lost(monkeypatch):
+    """DeepSeek 把 usage 挂在最后一帧(choices 非空、finish_reason=stop)上。
+
+    只从"choices 为空"的分支里收 usage 会漏掉这种形状:协议上两家都合法,
+    但账本会少一行、状态条冻在第一轮(2026-12-13 真实踩到)。
+    """
+    deepseek_usage = SimpleNamespace(
+        prompt_tokens=35, completion_tokens=42, total_tokens=77, prompt_cache_hit_tokens=0
+    )
+    tail = SimpleNamespace(
+        choices=[SimpleNamespace(delta=None, finish_reason='stop')], usage=deepseek_usage
+    )
+    _patch(monkeypatch, [_delta('答'), tail])
+    seen, finishes = [], []
+
+    async def run():
+        async for delta, finish in cs.chat_stream(
+            [{'role': 'user', 'content': 'hi'}],
+            on_usage=lambda alias, usage, ms: seen.append(usage),
+        ):
+            finishes.append(finish)
+
+    _drive(run)
+    assert len(seen) == 1
+    assert seen[0] == TokenUsage(prompt=35, cached=0, completion=42, total=77)
+    # 带 usage 的那一帧照样要把 finish_reason 透传出去,不能吞
+    assert finishes == [None, 'stop']
+
+
 def test_usage_total_defaults_and_cached_clamped():
     """total 缺省回退 prompt+completion;命中数脏成大于 prompt 时钳住,否则成本算负数"""
     no_total = from_sdk_usage(SimpleNamespace(prompt_tokens=10, completion_tokens=5))
