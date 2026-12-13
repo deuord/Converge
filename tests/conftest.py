@@ -25,6 +25,18 @@ def require_db():
         pytest.skip("PostgreSQL 连不上:先 `docker compose up -d`,或设 TEST_DATABASE_URL")
 
 
+@pytest.fixture(autouse=True)
+def isolated_workspace(tmp_path, monkeypatch):
+    """把所有测试的工作区根指向 tmp_path。
+
+    默认 workspace_root 是仓库里的 workspaces/,不隔离的话每个用例都会在源码树里
+    留下 s-tool / s-ro 这类目录(测试噪音混进真实工作区)。
+    """
+    from config.setting import get_setting
+
+    monkeypatch.setattr(get_setting(), "workspace_root", str(tmp_path / "workspaces"))
+
+
 @pytest.fixture()
 def db():
     """直连 store 层用的 DB 会话(集成测试)"""

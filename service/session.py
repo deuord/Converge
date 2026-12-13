@@ -28,6 +28,17 @@ class SessionService:
     def get(self,session_id: str) -> SessionRow | None:
         return self.store.get(session_id)
 
+    def set_permission(self,session_id: str, mode: str) -> SessionRow | None:
+        """切会话的权限模式(readonly/workspace/auto/full)
+
+        合法性已在 schema 的 pattern 里挡住(非法值 422),这里只兜"会话不存在"。
+        """
+        try:
+            self.store.set_permission(session_id, mode)
+        except ValueError as e:
+            raise AppError(CODE_NOT_FOUND, str(e)) from None
+        return self.store.get(session_id)
+
     def delete(self,session_id: str) -> None:
         try:
             self.store.delete(session_id)

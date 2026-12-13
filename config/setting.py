@@ -112,9 +112,10 @@ class Setting(BaseSettings):
     # env 里的值(如 AGENT_MAX_STEPS)可覆写字段;extra="ignore" 忽略无关环境变量
     model_config = SettingsConfigDict(extra="ignore")
     agent_max_steps: int = 6
-    # 工具沙箱根:所有文件工具的路径都必须在它之内(解析符号链接后仍然成立)。
-    # 默认项目根,这样 ./docs/xxx 相对路径天然可用;要读写别处用 WORKSPACE_ROOT 覆写
-    workspace_root: str = str(PROJECT_ROOT)
+    # 工具沙箱根:每个会话在它下面有独立子目录 workspaces/<session_id>/。
+    # 默认不指向仓库根(以前默认 PROJECT_ROOT,agent 干活直接写进 Converge 源码,
+    # 仓库根冒出过 w.py/weather.json);要放到别处用 WORKSPACE_ROOT 覆写
+    workspace_root: str = str(PROJECT_ROOT / "workspaces")
     # read_file 的大小上限(字节):超限直接拒绝,不让模型把 2GB 日志读进内存和上下文
     max_read_bytes: int = 2 * 1024 * 1024
     # CORS 白名单:本项目工具能读写文件,放开任意来源等于让任何网页都能借用户浏览器

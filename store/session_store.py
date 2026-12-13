@@ -101,6 +101,22 @@ class SessionStore:
         row.title = title
         self.db.flush()
 
+    def set_permission(self, session_id: str, mode: str):
+        """保存会话的权限模式(readonly/workspace/auto/full,校验在 service 层)"""
+        row = (
+            self.db.execute(
+                select(SessionRow).where(
+                    SessionRow.session_id == session_id, SessionRow.deleted_at.is_(None)
+                )
+            )
+            .scalars()
+            .first()
+        )
+        if row is None:
+            raise ValueError(f"session 不存在或已删除: {session_id}")
+        row.permission_mode = mode
+        self.db.flush()
+
     def record_llm_call(
         self,
         session_id: str,

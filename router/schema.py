@@ -16,6 +16,15 @@ class ChatRequest(BaseModel):
     # session_id 是 store 生成的 24 位 hex,限长防超长串打到 DB 查询
     session_id: str | None = Field(default=None, max_length=64)
     model: str | None = Field(default=None, max_length=64)  # models.yaml 里的别名,None 用默认
+    # 权限模式:前端下拉的四档(见 common/permission.py)。带了这个字段就落库到会话,
+    # 之后所有回合都按它裁决;None = 不改(沿用会话已存的档位)
+    permission_mode: str | None = Field(default=None, pattern="^(readonly|workspace|auto|full)$")
+
+
+class PermissionUpdate(BaseModel):
+    """PATCH /api/v1/sessions/{id}/permission:切档单个会话的权限模式"""
+
+    mode: str = Field(pattern="^(readonly|workspace|auto|full)$")
 
 
 class ResumeRequest(BaseModel):
@@ -42,6 +51,8 @@ class SessionOut(BaseModel):
     title: str | None
     # pending:回合断点,前端靠它渲染"待确认"状态;None = 无断点
     pending: dict[str, Any] | None
+    # 权限模式:readonly/workspace/auto/full(前端输入框左下角下拉的当前值)
+    permission_mode: str
     created_at: datetime
     updated_at: datetime
 

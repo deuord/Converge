@@ -4,6 +4,7 @@
 # 这里把 workspace_root 指到 tmp_path,不碰仓库;# 每条用例自建 session 行(RecentFile 有外键)。
 import pytest
 
+from common.workspace import workspace_dir
 from config.setting import get_setting
 from store.session_store import SessionStore
 from tool.file import edit_file, list_dir, list_recent_files, read_file, write_file
@@ -16,7 +17,7 @@ def box(db, monkeypatch, tmp_path):
     store = SessionStore(db)
     row = store.create()
     db.commit()
-    yield _Box(db, row.session_id, tmp_path)
+    yield _Box(db, row.session_id, workspace_dir(row.session_id))
     store.delete(row.session_id)
     db.commit()
 
@@ -80,7 +81,7 @@ def test_list_dir_puts_dirs_first_and_truncates(box):
     for i in range(205):
         (box.root / f'f{i:03d}.txt').write_text('x', encoding='utf-8')
     (box.root / 'zd').mkdir()
-    out = list_dir('.')
+    out = list_dir(box.sid, '.')
     assert out.splitlines()[0].startswith('.（共206项,目录在前）')
     assert out.splitlines()[1] == 'zd/'  # 目录排在文件前面
     assert '只显示前200' in out
@@ -88,9 +89,9 @@ def test_list_dir_puts_dirs_first_and_truncates(box):
 
 
 def test_list_dir_reports_missing_and_not_a_dir(box):
-    assert list_dir('nope') == '路径不存在:nope'
+    assert list_dir(box.sid, 'nope') == '路径不存在:nope'
     write_file('one.txt', 'x', box.db, box.sid)
-    assert list_dir('one.txt') == '不是目录:one.txt'
+    assert list_dir(box.sid, 'one.txt') == '不是目录:one.txt'
 
 
 def test_recent_files_newest_first_and_limited(box):

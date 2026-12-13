@@ -15,14 +15,19 @@ from service.runtime import RuntimeSession
 class FakeRow:
     pending = None
 
+    def __init__(self, mode='workspace'):
+        # 默认档;只读用例传 'readonly'
+        self.permission_mode = mode
+
 
 class FakeStore:
-    def __init__(self):
+    def __init__(self, mode='workspace'):
         self.pending = None
         self.messages = []
+        self.mode = mode
 
     def get(self, session_id):
-        return FakeRow()
+        return FakeRow(self.mode)
 
     def save_pending(self, session_id, pending):
         self.pending = pending
@@ -65,7 +70,7 @@ def _stream_factory(call):
     """第一次调用返回一个工具调用,第二次返回收尾文本(ReAct 两轮)"""
     seen = {'n': 0}
 
-    async def fake_stream(messages, model=None, tools=None, on_usage=None):
+    async def fake_stream(messages, model=None, tools=None, on_usage=None, system_suffix=None):
         seen['n'] += 1
         if seen['n'] == 1:
             yield (SimpleNamespace(content='', tool_calls=[call]), 'tool_calls')
@@ -75,8 +80,8 @@ def _stream_factory(call):
     return fake_stream
 
 
-def _env(monkeypatch, execute):
-    store = FakeStore()
+def _env(monkeypatch, execute, mode='workspace'):
+    store = FakeStore(mode)
     monkeypatch.setattr(chat_service, 'SessionStore', lambda db: store)
     monkeypatch.setattr(chat_service.registry, 'execute', execute)
     return store, FakeDb()
@@ -113,6 +118,33 @@ def test_normal_tool_executes_and_pairs_message(monkeypatch):
     assert tool_msg.tool_call_id == 'call_1'
     assert tool_msg.content == '目录内容'
     assert db.commits >= 2  # 每条 tool 消息单独提交
+
+
+def test_readonly_mode_denies_write_and_still_pairs(monkeypatch):
+    """只读模式:写工具不执行,但拒绝也是业务结果——照常回灌 tool 消息,模型能改做法
+
+    这是最容易写错的一条:被拒绝时如果直接 continue / return,tool_call 就没配对的
+    tool 消息,下次请求重组上下文时上游直接 400。
+    """
+
+    async def execute(name, arguments, context=None):
+        raise AssertionError('只读模式下不该走到 registry.execute')
+
+    store, db = _env(monkeypatch, execute, mode='readonly')
+    monkeypatch.setattr(
+        chat_service,
+        'chat_stream',
+        _stream_factory(_tool_call('write_file', {'path': 'a.txt', 'content': 'x'})),
+    )
+
+    events = _collect(chat_service.run_turn(db, RuntimeSession('s-ro'), '写文件'))
+
+    tool_events = [e for e in events if isinstance(e, ToolCallEvent)]
+    assert tool_events and tool_events[0].result.startswith('工具调用被拒绝')
+    assert '只读' in tool_events[0].result
+    assert any(isinstance(e, DoneEvent) for e in events)
+    assert [m.role for m in store.messages] == ['user', 'assistant', 'tool', 'assistant']
+    assert store.messages[2].tool_call_id == 'call_1'
 
 
 def test_tool_failure_is_wrapped_and_still_paired(monkeypatch):

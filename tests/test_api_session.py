@@ -41,6 +41,36 @@ def test_history_pagination_and_404(client, db):
     assert client.get(f"/api/v1/sessions/{sid}/messages").json()["code"] == 404
 
 
+def test_session_defaults_to_workspace_permission(client):
+    """新会话默认「工作区可写」:能用但不失控,不是 full"""
+    data = client.post("/api/v1/sessions", json={}).json()["data"]
+    assert data["permission_mode"] == "workspace"
+    client.delete(f"/api/v1/sessions/{data['session_id']}")
+
+
+def test_patch_permission_updates_session(client):
+    sid = client.post("/api/v1/sessions", json={}).json()["data"]["session_id"]
+    body = client.patch(f"/api/v1/sessions/{sid}/permission", json={"mode": "readonly"}).json()
+    assert body["code"] == 200 and body["data"]["permission_mode"] == "readonly"
+    # 落库了:重新读列表能拿到 readonly(不是只在响应里改了一下)
+    items = client.get("/api/v1/sessions?page=1&page_size=50").json()["data"]["items"]
+    assert next(i for i in items if i["session_id"] == sid)["permission_mode"] == "readonly"
+    client.delete(f"/api/v1/sessions/{sid}")
+
+
+def test_patch_permission_rejects_unknown_mode_400(client):
+    """四档是闭集:拼错不该被悄悄回落到默认档,直接 400(项目统一把校验错转 envelope)"""
+    sid = client.post("/api/v1/sessions", json={}).json()["data"]["session_id"]
+    body = client.patch(f"/api/v1/sessions/{sid}/permission", json={"mode": "yolo"}).json()
+    assert body["code"] == 400
+    client.delete(f"/api/v1/sessions/{sid}")
+
+
+def test_patch_permission_404_on_missing_session(client):
+    body = client.patch("/api/v1/sessions/no-such/permission", json={"mode": "auto"}).json()
+    assert body["code"] == 404
+
+
 def test_delete_flow(client):
     sid = client.post("/api/v1/sessions", json={}).json()["data"]["session_id"]
     assert client.delete(f"/api/v1/sessions/{sid}").json()["code"] == 200

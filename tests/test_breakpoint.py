@@ -18,6 +18,8 @@ from service.runtime import RuntimeSession
 
 
 class FakeRow:
+    permission_mode = 'workspace'  # 权限相关的用例各自覆盖这一行
+
     def __init__(self, pending):
         self.pending = pending
 
@@ -96,7 +98,7 @@ def test_run_turn_stops_at_confirm_and_saves_pending(fake_env, monkeypatch):
     """非白名单命令 → 存断点 + ConfirmRequestEvent + 结束本段(不执行命令)"""
     store, db, executed = fake_env
 
-    async def fake_stream(messages, model=None, tools=None, on_usage=None):
+    async def fake_stream(messages, model=None, tools=None, on_usage=None, system_suffix=None):
         yield (_text_delta(""), "tool_calls")
         # 上面那片没有 tool_calls,改在第二片给;模拟真实流:首片只有 delta
         yield (SimpleNamespace(content="", tool_calls=[_cmd_call()]), None)
@@ -137,7 +139,7 @@ def test_resume_approve_executes_and_continues(fake_env, monkeypatch):
 
     streams = 0
 
-    async def fake_stream(messages, model=None, tools=None, on_usage=None):
+    async def fake_stream(messages, model=None, tools=None, on_usage=None, system_suffix=None):
         nonlocal streams
         streams += 1
         yield (_text_delta("全部完成"), "stop")
@@ -174,7 +176,7 @@ def test_resume_reject_does_not_execute(fake_env, monkeypatch):
         SimpleNamespace(role="assistant", content=None, tool_calls=[], tool_call_id=None)
     )
 
-    async def fake_stream(messages, model=None, tools=None, on_usage=None):
+    async def fake_stream(messages, model=None, tools=None, on_usage=None, system_suffix=None):
         yield (_text_delta("好的,那不跑了"), "stop")
 
     monkeypatch.setattr(chat_service, "chat_stream", fake_stream)
@@ -270,7 +272,7 @@ def test_run_turn_ask_user_stops_and_saves_pending_no_timeout(fake_env, monkeypa
     """ask_user → 存断点 + AskUserEvent + 结束本段;断点无超时(expires_at=None)"""
     store, db, executed = fake_env
 
-    async def fake_stream(messages, model=None, tools=None, on_usage=None):
+    async def fake_stream(messages, model=None, tools=None, on_usage=None, system_suffix=None):
         yield (SimpleNamespace(content="", tool_calls=[_ask_call(options=["密码", "验证码"])]), None)
 
     monkeypatch.setattr(chat_service, "chat_stream", fake_stream)
@@ -296,7 +298,7 @@ def test_resume_ask_user_answered(fake_env, monkeypatch):
         SimpleNamespace(role="assistant", content=None, tool_calls=[], tool_call_id=None)
     )
 
-    async def fake_stream(messages, model=None, tools=None, on_usage=None):
+    async def fake_stream(messages, model=None, tools=None, on_usage=None, system_suffix=None):
         yield (_text_delta("好的,用验证码方案"), "stop")
 
     monkeypatch.setattr(chat_service, "chat_stream", fake_stream)
@@ -324,7 +326,7 @@ def test_resume_ask_user_declined(fake_env, monkeypatch):
         SimpleNamespace(role="assistant", content=None, tool_calls=[], tool_call_id=None)
     )
 
-    async def fake_stream(messages, model=None, tools=None, on_usage=None):
+    async def fake_stream(messages, model=None, tools=None, on_usage=None, system_suffix=None):
         yield (_text_delta("那我按默认方案继续"), "stop")
 
     monkeypatch.setattr(chat_service, "chat_stream", fake_stream)
@@ -373,7 +375,7 @@ def test_ask_user_has_no_timeout_state(fake_env, monkeypatch):
         SimpleNamespace(role="assistant", content=None, tool_calls=[], tool_call_id=None)
     )
 
-    async def fake_stream(messages, model=None, tools=None, on_usage=None):
+    async def fake_stream(messages, model=None, tools=None, on_usage=None, system_suffix=None):
         yield (_text_delta("继续"), "stop")
 
     monkeypatch.setattr(chat_service, "chat_stream", fake_stream)

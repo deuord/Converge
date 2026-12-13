@@ -90,6 +90,17 @@ class SessionRow(Base, TimestampMixin):
         String(64), nullable=True, comment="会话标题,首轮用户消息截断生成;NULL=尚未生成"
     )
 
+    # 权限模式(见 common/permission.py):readonly / workspace / auto / full。
+    # 会话级而不是全局配置:同一个用户的两次对话可以一个只读、一个完全权限。
+    # 字符串存库不用 Enum 类型:加档位是纯应用层改动,不用迁移 PG 的类型
+    permission_mode: Mapped[str] = mapped_column(
+        String(16),
+        nullable=False,
+        default="workspace",
+        server_default="workspace",
+        comment="权限模式:readonly/workspace/auto/full",
+    )
+
 
 class Message(Base, TimestampMixin):
     """消息表:一列一条 LLM 消息(user / assistant / tool)

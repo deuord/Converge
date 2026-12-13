@@ -25,7 +25,7 @@ def _fake_stream(texts, seen: list | None = None, finish_reason: str | None = "s
     finish_reason 默认 "stop"(正常结束);传 "length" 模拟被 max_tokens 截断。
     """
 
-    async def fake(messages, model=None, tools=None, on_usage=None):
+    async def fake(messages, model=None, tools=None, on_usage=None, system_suffix=None):
         if seen is not None:
             seen.append(messages)
         for t in texts:
@@ -41,7 +41,7 @@ def _fake_stream(texts, seen: list | None = None, finish_reason: str | None = "s
 def _fake_stream_raising(exc):
     """假 LLM 流:第一次迭代就抛异常(验 error 帧)"""
 
-    async def fake(messages, model=None, tools=None, on_usage=None):
+    async def fake(messages, model=None, tools=None, on_usage=None, system_suffix=None):
         raise exc
         yield  # pragma: no cover — 有 yield 才是异步生成器
 
@@ -137,7 +137,7 @@ def test_truncated_reply_stops_immediately(client, monkeypatch, db):
     def counting_fake(texts, **kw):
         inner = _fake_stream(texts, finish_reason="length")
 
-        async def fake(messages, model=None, tools=None, on_usage=None):
+        async def fake(messages, model=None, tools=None, on_usage=None, system_suffix=None):
             calls.append(1)
             async for item in inner(messages, model=model, tools=tools):
                 yield item
@@ -173,7 +173,7 @@ def test_truncated_with_half_json_tool_call_is_422_not_502(client, monkeypatch):
 
     fn = SimpleNamespace(name="read_file", arguments='{"path": "半截')
 
-    async def fake(messages, model=None, tools=None, on_usage=None):
+    async def fake(messages, model=None, tools=None, on_usage=None, system_suffix=None):
         yield SimpleNamespace(
             content="先说一半",
             tool_calls=[SimpleNamespace(index=0, id="call_half", function=fn)],

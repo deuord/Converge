@@ -37,6 +37,7 @@ async def _sse_stream(
     session_id: str | None,
     make_events: Callable[[RuntimeSession], AsyncIterator[Event]],
     db: Session,
+    permission_mode: str | None = None,
 ) -> AsyncIterator[str]:
     """把 service 层的事件流转成 SSE 帧。run_turn / resume_turn 共用:
     首帧 session → 事件帧 → 15s : ping 心跳 → 断连时干净关闭子生成器。"""
@@ -53,6 +54,11 @@ async def _sse_stream(
                 return
         else:
             row = svc.create()
+        # 请求里带了权限模式就先落库(新会话也能在首轮生效),再开始跑回合。
+        # 放在第一次 yield 之前:SSE 已经开始后就没法再返回 422/500 了,只能吞
+        if permission_mode:
+            svc.set_permission(row.session_id, permission_mode)
+            db.commit()
         session = get_or_create(row.session_id)
 
         yield sse({"type": "session", "session_id": row.session_id})
@@ -107,6 +113,7 @@ async def chat(req: ChatRequest, db: Annotated[Session, Depends(get_db)]):
             req.session_id,
             lambda session: run_turn(db, session, req.content, model=req.model),
             db,
+            req.permission_mode,
         ),
         media_type="text/event-stream",
         headers=_SSE_HEADERS,

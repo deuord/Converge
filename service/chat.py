@@ -16,19 +16,20 @@ from common.event import (
     ToolCallEvent,
 )
 from common.obs import add_metric, log_event, now_monotonic
+from common.permission import CONFIRM, DENY, PermissionMode, decide
 from common.response import (
     CODE_AGENT_INCOMPLETE,
     CODE_BAD_REQUEST,
     CODE_INTERNAL_ERROR,
     CODE_LLM_ERROR,
 )
+from common.workspace import is_inside, resolve_command_cwd, workspace_dir
 from config.setting import get_setting
 from llm.chat_stream import LLMError, chat_stream
 from service.runtime import RuntimeSession
 from store.session_store import SessionStore
 from tool import calls
 from tool.ask_user import register as register_ask_user_tools
-from tool.command import is_auto_approved
 from tool.command import register as register_command_tools
 from tool.file import register as register_file_tools
 from tool.registry import registry
@@ -66,6 +67,42 @@ def _session_title(text: str) -> str:
     取首行去空白,30 字符封顶(列宽 64,中文不会截半——Python 按字符切)"""
     line = text.strip().splitlines()[0] if text.strip() else ""
     return line[:30]
+
+
+def _session_mode(store: SessionStore, session_id: str) -> PermissionMode:
+    """读会话的权限模式(库是唯一真相,进程内存不缓存:用户可以随时切档)"""
+    row = store.get(session_id)
+    return PermissionMode.parse(row.permission_mode if row is not None else None)
+
+
+def _cwd_inside(args: dict, session_id: str) -> bool:
+    """run_command 的 cwd 是否落在本会话工作区;auto 模式靠它决定能否自动放行"""
+    try:
+        return is_inside(resolve_command_cwd(args.get("cwd"), session_id), session_id)
+    except (OSError, ValueError):
+        return False
+
+
+def _permission_hint(mode: PermissionMode, session_id: str) -> str:
+    """把"当前模式 + 工作区路径"补进系统提示:模型得知道边界在哪,才不会先写再被拒"""
+    ws = workspace_dir(session_id)
+    rules = {
+        PermissionMode.READONLY: (
+            "当前权限是「只读」:只能读文件和执行只读命令,写文件会被直接拒绝,不要尝试写。"
+        ),
+        PermissionMode.WORKSPACE: (
+            "当前权限是「工作区可写」:可以读写工作区内的文件;非只读命令会先请求用户确认。"
+        ),
+        PermissionMode.AUTO: (
+            "当前权限是「自主审查」:工作区内的常规命令会自动执行,"
+            "越界或高危命令仍会请求用户确认。"
+        ),
+        PermissionMode.FULL: (
+            "当前权限是「完全权限」:命令不再请求确认,也能访问工作区外的路径(敏感文件除外),"
+            "所以每一步都要自己把风险想清楚。"
+        ),
+    }
+    return f"{rules[mode]}\n当前会话工作区:{ws}(相对路径都相对它解析)"
 
 
 def _load_pending(store: SessionStore, session: RuntimeSession) -> dict | None:
@@ -117,6 +154,9 @@ async def _react(
     call_index 之前的工具结果已在库里,恢复时绝不会重跑。
     """
     store = SessionStore(db)
+    # 每回合现读一次权限模式:用户可能刚在界面上切了档,不能缓存
+    mode = _session_mode(store, session.session_id)
+    system_suffix = _permission_hint(mode, session.session_id)
     max_steps = get_setting().agent_max_steps
     started = now_monotonic()  # v2.4 观测:回合耗时
     tool_calls_ok = 0
@@ -151,6 +191,7 @@ async def _react(
                     model=model,
                     tools=registry.definitions,  # 一份注册表两用:这里给模型看
                     on_usage=lambda m, u, l: usage_rows.append((m, u, l)),
+                    system_suffix=system_suffix,
                 ):
                     if delta.content:
                         content += delta.content
@@ -221,12 +262,17 @@ async def _react(
             while i < len(calls_list):
                 c = calls_list[i]
 
-                # ---- v2.1 断点拦截:run_command 非白名单 → 存断点 + 发确认 + 结束本段 ----
+                # ---- 按会话权限模式裁决这一步工具调用:ALLOW 直接执行 / CONFIRM 断点 /
+                # DENY 直接拒(见 common/permission.py)。只读命令白名单在四个模式里都免确认。
                 # 确认不挂起连接:断点落 session.pending(JSONB),用户回答后由新请求
-                # POST /api/chat/resume 续跑。白名单只读命令免确认(is_auto_approved)。
-                if c["name"] == "run_command" and not is_auto_approved(
-                    str(c["arguments"].get("cmd", ""))
-                ):
+                # POST /api/chat/resume 续跑。
+                decision = decide(
+                    mode,
+                    c["name"],
+                    c["arguments"],
+                    cwd_inside=_cwd_inside(c["arguments"], session.session_id),
+                )
+                if decision.action == CONFIRM:
                     pending = {
                         "kind": "confirm",
                         "step": step,
@@ -292,31 +338,43 @@ async def _react(
                     )
                     return  # 结束本段,等用户回答
 
-                # 普通工具(含白名单命令)直接执行;同步 handler 走线程池不卡事件循环。
-                # 工具失败是**业务结果**,就地包装成错误文本回灌,让模型自纠。
-                try:
-                    result = await registry.execute(
-                        c["name"],
-                        c["arguments"],
-                        context={"db": db, "session_id": session.session_id},
-                    )
-                    tool_content = str(result)
-                    tool_calls_ok += 1
-                    log_event("tool_call", tool=c["name"], ok=True)
-                except Exception as tool_err:  # noqa: BLE001 — 工具可能抛任意异常,一律当业务失败回灌
+                if decision.action == DENY:
+                    # 拒绝也是**业务结果**:照常回灌给模型(它据此换个做法),不弹确认、不重试。
+                    # 只读模式下模型想写文件就走这条路,而不是把整轮打成 500。
                     tool_calls_fail += 1
-                    log_event("tool_call", tool=c["name"], ok=False)
-                    logger.warning(
-                        "tool_exec_failed",
-                        session_id=session.session_id,
-                        tool=c["name"],
-                        args=c["arguments"],
-                        error=str(tool_err),
-                    )
-                    # 工具内部可能已 flush SQL,失败让事务进入 aborted 状态,
-                    # 必须 rollback 恢复 Session 可用(最近文件记录丢失可接受)
-                    db.rollback()
-                    tool_content = f"工具执行失败: {tool_err!s}"
+                    log_event("tool_denied", tool=c["name"], reason=decision.reason)
+                    tool_content = f"工具调用被拒绝:{decision.reason}"
+                else:
+                    # 普通工具直接执行;同步 handler 走线程池不卡事件循环。
+                    # 工具失败是**业务结果**,就地包装成错误文本回灌,让模型自纠。
+                    try:
+                        result = await registry.execute(
+                            c["name"],
+                            c["arguments"],
+                            context={
+                                "db": db,
+                                "session_id": session.session_id,
+                                # 权限进 context:文件工具据此决定放不放行工作区外路径
+                                "permission": mode.value,
+                            },
+                        )
+                        tool_content = str(result)
+                        tool_calls_ok += 1
+                        log_event("tool_call", tool=c["name"], ok=True)
+                    except Exception as tool_err:  # noqa: BLE001 — 工具可能抛任意异常,一律当业务失败回灌
+                        tool_calls_fail += 1
+                        log_event("tool_call", tool=c["name"], ok=False)
+                        logger.warning(
+                            "tool_exec_failed",
+                            session_id=session.session_id,
+                            tool=c["name"],
+                            args=c["arguments"],
+                            error=str(tool_err),
+                        )
+                        # 工具内部可能已 flush SQL,失败让事务进入 aborted 状态,
+                        # 必须 rollback 恢复 Session 可用(最近文件记录丢失可接受)
+                        db.rollback()
+                        tool_content = f"工具执行失败: {tool_err!s}"
 
                 # 不管成功失败,**必须**给每个 tool_call_id 塞一条 tool 消息
                 session.messages.append(
@@ -516,6 +574,8 @@ async def resume_turn(
 
         use_model = model or pending.get("model")
         kind = pending.get("kind")
+        # 续跑时重新读模式:用户可能在看确认弹窗期间把权限切走
+        mode = _session_mode(store, session.session_id)
         cancelled = False
 
         if kind == "confirm":
@@ -525,7 +585,11 @@ async def resume_turn(
                     result = await registry.execute(
                         pending["name"],
                         pending["args"],
-                        context={"db": db, "session_id": session.session_id},
+                        context={
+                            "db": db,
+                            "session_id": session.session_id,
+                            "permission": mode.value,
+                        },
                     )
                     result_text = str(result)
                 except Exception as e:  # noqa: BLE001 — 工具失败当业务结果回灌

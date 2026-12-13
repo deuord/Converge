@@ -6,7 +6,7 @@ from sqlalchemy.orm import Session
 
 from common.pagination import PageQuery, page_data, page_query
 from common.response import CODE_NOT_FOUND, AppError, ok
-from router.schema import MessageOut, SessionOut, SessionUsageOut
+from router.schema import MessageOut, PermissionUpdate, SessionOut, SessionUsageOut
 from service.session import SessionService
 from store.db import get_db
 
@@ -18,6 +18,9 @@ def _register():
     router.add_api_route("/api/v1/sessions", list, methods=["GET"])
     router.add_api_route("/api/v1/sessions/{session_id}/messages", list_messages, methods=["GET"])
     router.add_api_route("/api/v1/sessions/{session_id}/usage", usage, methods=["GET"])
+    router.add_api_route(
+        "/api/v1/sessions/{session_id}/permission", set_permission, methods=["PATCH"]
+    )
     router.add_api_route("/api/v1/sessions/{session_id}", delete, methods=["DELETE"])
 
 
@@ -58,6 +61,15 @@ def usage(
     """会话累计用量:前端输入框下方状态条(轮次/步数/token/缓存命中率/上下文占比)"""
     data = SessionService(db).usage(session_id)
     return ok(SessionUsageOut.model_validate(data).model_dump(mode="json"))
+
+
+def set_permission(
+    session_id: str, req: PermissionUpdate, db: Annotated[Session, Depends(get_db)]
+) -> dict:
+    """切会话的权限模式;返回更新后的会话(前端据此刷新下拉和状态)"""
+    row = SessionService(db).set_permission(session_id, req.mode)
+    db.commit()
+    return ok(SessionOut.model_validate(row).model_dump(mode="json"))
 
 
 def delete(

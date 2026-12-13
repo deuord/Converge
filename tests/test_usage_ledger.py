@@ -37,7 +37,7 @@ def _fake_stream(texts, usage=(11, 7), cached=0, latency_ms=123.4):
     回调参数是归一后的 TokenUsage,不是 SDK 原始对象。
     """
 
-    async def fake(messages, model=None, tools=None, on_usage=None):
+    async def fake(messages, model=None, tools=None, on_usage=None, system_suffix=None):
         for t in texts:
             yield SimpleNamespace(content=t, tool_calls=None), None
         if on_usage is not None and usage is not None:

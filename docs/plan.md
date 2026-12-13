@@ -14,12 +14,12 @@
 
 | 项 | 状态 |
 | --- | --- |
-| 测试 | ✅ pytest 17 个文件 / 130 个用例（SSE 帧序、断点续跑、命令白名单、工具沙箱、**文件工具真实读写**、**SDK 层流式 usage 归一**、**工具执行与消息配对**、观测联动、token 账本、缓存/峰谷计价（含 exclude 式高峰窗口）、会话用量聚合、API 契约）；2026-12-13 复跑 130 passed（10.5s），**分支覆盖率 94%**（`make cov`，pytest-cov 已进 dev 依赖）；剩余未覆盖主要是 SSE 心跳/断连收尾、resume 的少数分支和若干防御性 except；⚠️ 仍未覆盖「流式响应下 `Depends(get_db)` 的生命周期」——TestClient 会缓冲整个 body，测不出中途断开 |
+| 测试 | ✅ pytest 21 个文件 / 166 个用例（SSE 帧序、断点续跑、命令白名单、工具沙箱、**文件工具真实读写**、**SDK 层流式 usage 归一**、**工具执行与消息配对**、观测联动、token 账本、缓存/峰谷计价（含 exclude 式高峰窗口）、会话用量聚合、**四档权限矩阵**、**会话工作区隔离**、API 契约）；2026-12-13 复跑 166 passed（15.5s），**行覆盖率 94%**（`make cov`，pytest-cov 已进 dev 依赖）；剩余未覆盖主要是 SSE 心跳/断连收尾、resume 的少数分支和若干防御性 except；⚠️ 仍未覆盖「流式响应下 `Depends(get_db)` 的生命周期」——TestClient 会缓冲整个 body，测不出中途断开 |
 | 代码质量 | ✅ ruff（lint + format）+ pre-commit；⚠️ 未接 mypy（`plan-common` 里写的 ruff+mypy 只兑现了一半） |
 | CI | ❌ 无 `.github/workflows`（随 P0-4 一起做） |
 | 容器化 | ⚠️ 只有 postgres 的 compose；无应用 Dockerfile、无公网地址 |
 | 文档 | ✅ 分版本 plan + ADR + README；⚠️ 文档量已接近代码量，仍是负债（见「七、文档纪律」） |
-| 安全 | ✅ 路径沙箱（`_safe_path` 解析后校验 `is_relative_to(workspace_root)`，防 `../` 与软链逃逸）+ 敏感文件黑名单（`.env` / `.git/` / `models.yaml` / `.ssh/`）+ `read_file` 2MB 上限 + 写入大小校验 + `run_command` 只读白名单；⚠️ `run_command` 仍是 `shell=True`，白名单的定位是「减少打扰」不是安全边界，无进程级隔离 |
+| 安全 | ✅ 每会话独立工作区（`workspaces/<session_id>/`，`_safe_path` 解析后校验 `is_relative_to`，防 `../` 与软链逃逸）+ 四档权限（只读 / 工作区内可写 / 自主审查 / 完全权限）+ 敏感文件黑名单（`.env` / `.git/` / `models.yaml` / `.ssh/`，完全权限下仍拦）+ `read_file` 2MB 上限 + 写入大小校验 + `run_command` 只读白名单；⚠️ `run_command` 仍是 `shell=True`，白名单与「自主审查」的定位是**减少打扰**不是安全边界，真正隔离要靠容器 |
 
 ## 二、当前状态（诚实台账）
 
@@ -32,6 +32,8 @@
 | 前端：流式渲染 + 断点回答 UI + resume + 断线恢复 | ✅ 已实现 | 独立仓库 `converge-web` |
 | 回合断点 / confirm / ask_user / resume | ✅ 已实现：pending(JSONB) 落库、断点精确到 call_index、恢复绝不重跑已执行工具、finally 补占位保半截正文 | `service/chat.py` · `router/chat.py` |
 | 命令执行安全：只读白名单自动放行，其余转确认 | ✅ 已实现（`shell=True` + 30s 超时 + 输出 4000 字截断） | `tool/command.py` |
+| 权限模式：四档（只读 / 工作区内可写 / 自主审查 / 完全权限） | ✅ 会话级设置，随会话落库（`session.permission_mode`），前端输入框左侧下拉可切、后端 `PATCH /api/v1/sessions/{id}/permission`；`decide(mode, tool, args)` 一处裁决：只读拒写、工作区档非白名单命令转确认、自主审查在工作区内非高危命令直接放行、完全权限放行区外路径；**「自主审查」是静态高危清单，不是模型审查**，定位是减少打扰 | `common/permission.py` · `service/chat.py` · `converge-web` 的 `PermissionSelect` |
+| 会话工作区：每个会话一个目录 | ✅ `workspaces/<session_id>/`，懒创建；文件工具与 `run_command` 的 cwd 默认落在其中，彻底解决「web 端没有工作区概念、agent 直接在源码树里写文件」 | `common/workspace.py` |
 | token 统计 | ✅ 按次落库：`llm_call` 表一行一次调用（model / step / prompt / **cached** / completion / total / latency）；`GET /api/metrics/usage?days=7` 聚合 today / by_model / by_day / **by_tier**，带缓存命中率；成本按「缓存命中/未命中 × 峰时/闲时」两维计价（价格在 `models.yaml`，账本不存价；闲时支持 include/exclude 两种窗口语义 + 按星期生效，能表达 DeepSeek 那种「工作日白天高峰、其余全闲时」）；未配价格的模型进 `unpriced_models`，不当 0 元 | `store/model.py` · `llm/usage.py` · `common/pricing.py` · `router/metrics.py` |
 | 会话用量状态条 | ✅ 前端输入框下方常驻：轮次 / 步数 / tok/s / 总·入·出 token / 缓存命中率 / 上下文占比环；数据来自 `GET /api/v1/sessions/{id}/usage`（流结束、中断、切会话时拉取，失败静默——旁路展示不打断对话） | `router/session.py` · `service/usage.py` · `converge-web` 的 `UsageBar` |
 | 可观测 | ✅ structlog JSON 日志 + `GET /api/metrics` 进程内聚合（重启归零）+ `GET /api/metrics/usage` 持久账本（重启不丢）；⚠️ 无 trace | `common/obs.py` · `router/metrics.py` |
@@ -140,7 +142,7 @@
 | 文档 | 只回答什么 | 实现记录 | 状态 |
 | --- | --- | --- | --- |
 | [plan-v1.md](plan-v1.md) | 对话基座怎么搭起来的 | **13 条**（#01–#13）：审计字段七件套、`Identity(always=True)`、SSE 首帧带 session_id、传输无关 runner、client 按 event loop 复用（含 WS→SSE 选型复盘）、空闲心跳 | ✅ 已实现，只增不改 |
-| [plan-v2.md](plan-v2.md) | ReAct 与工具怎么落地的 | **9 条**（#1–#9）：工具失败回灌、`max_steps` 显式终态帧、异常 rollback 兜底、中间 assistant 正文不落库、`finish_reason` 截断被当正常完成、同步 IO 卡事件循环、断点存库分段续跑、`ask_user` 去超时、观测埋点 + `/metrics` | ✅ 已实现，只增不改 |
+| [plan-v2.md](plan-v2.md) | ReAct 与工具怎么落地的 | **11 条**（#1–#11）：工具失败回灌、`max_steps` 显式终态帧、异常 rollback 兜底、中间 assistant 正文不落库、`finish_reason` 截断被当正常完成、同步 IO 卡事件循环、断点存库分段续跑、`ask_user` 去超时、观测埋点 + `/metrics`、修正 #9 的 usage 漏账、**四档权限 + 会话工作区** | ✅ 已实现，只增不改 |
 | [plan-v3.md](plan-v3.md) | 文档工具为什么缩编 | 0（未开始） | ⏸ 缩编 −70%，只剩 `move_file`/`make_dir`（P1-5） |
 | [plan-v4.md](plan-v4.md) | Eval 与 RAG 怎么拆进 P0 | 0（未开始） | ⬆ 已并入 P0-2 / P0-3 / P1-4 |
 | [plan-v5.md](plan-v5.md) | 桌面壳为什么暂缓 | 0（未开始） | ⏸ 暂缓，不进主线 |

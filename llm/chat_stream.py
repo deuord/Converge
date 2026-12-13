@@ -74,7 +74,7 @@ async def close_clients() -> None:
     _clients.clear()
 
 
-async def chat_stream(messages, model=None, tools=None, on_usage=None):
+async def chat_stream(messages, model=None, tools=None, on_usage=None, system_suffix=None):
     """流式调 LLM,逐段 yield delta 对象(async 生成器)
 
     model:   models.yaml 里的模型别名,None 用默认模型
@@ -84,6 +84,9 @@ async def chat_stream(messages, model=None, tools=None, on_usage=None):
              LLM 层也不该 import store(分层 + 单测要连库)。上游没发 usage chunk
              (断流/供应商不支持)时不回调——宁可少一行账,也不写 total=0 的假账。
              TokenUsage.cached 是命中 prefix cache 的输入 token,成本按它打折。
+    system_suffix: 追加到系统提示末尾的**动态**约束(当前权限模式、会话工作区路径)。
+             固定人设在地化在 _SYSTEM_PROMPT,随会话变化的部分走这里,不用把整段
+             人设复制一份到 service 层;调用方若已自带 system 消息则不注入(幂等)。
     """
 
     # ---------------- client:从模块级缓存取,不再每次新建 ----------------
@@ -121,7 +124,10 @@ async def chat_stream(messages, model=None, tools=None, on_usage=None):
     # v2.4:注入系统提示——引导模型合理使用工具(plan §2.2 ask_user 防滥用)。
     # 幂等:调用方若已在 messages 头部放过 system,就不重复插(支持将来自定义人设)。
     if not messages or messages[0].get("role") != "system":
-        messages = [{"role": "system", "content": _SYSTEM_PROMPT}, *messages]
+        system_content = _SYSTEM_PROMPT
+        if system_suffix:
+            system_content += "\n\n" + system_suffix.strip()
+        messages = [{"role": "system", "content": system_content}, *messages]
 
     # 流式 create 要 await,返回 AsyncStream;异常时 stream 未赋值
     try:

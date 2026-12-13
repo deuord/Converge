@@ -1,27 +1,41 @@
 # tests/test_tool_safety.py — 工具沙箱与工具调用缓冲的真逻辑测试(不需要 LLM/DB)
 import pytest
 
+from common.workspace import workspace_dir
 from config.setting import get_setting
 from tool.calls import ToolCallBufferError, buffer_tool_calls, parse_tool_calls
 from tool.file import _safe_path
 
+SID = "s1"
+
 
 @pytest.fixture()
 def workspace(tmp_path, monkeypatch):
-    """把沙箱根临时指向 tmp 下的 workspace,退出自动还原(monkeypatch 管单例属性)"""
+    """沙箱根指向 tmp,返回**会话工作区** <root>/<sid>(工具第一次用时自建)"""
     root = tmp_path / "workspace"
     root.mkdir()
     monkeypatch.setattr(get_setting(), "workspace_root", str(root))
-    return root
+    return workspace_dir(SID)
 
 
 def test_safe_path_rejects_traversal(workspace, tmp_path):
     """相对/绝对越界路径必须拒绝——否则模型能读 ~/.ssh/id_rsa"""
-    (tmp_path / "outside.txt").write_text("secret")
+    outside = workspace.parent / "outside.txt"
+    outside.write_text("secret")
     with pytest.raises(ValueError, match="路径越界"):
-        _safe_path("../outside.txt")
+        _safe_path("../outside.txt", SID)
     with pytest.raises(ValueError, match="路径越界"):
-        _safe_path(str(tmp_path / "outside.txt"))
+        _safe_path(str(tmp_path / "outside.txt"), SID)
+
+
+def test_full_mode_allows_outside_but_still_blocks_sensitive(workspace):
+    """完全权限是用户显式选择:放行区外路径,但敏感文件黑名单不因此失效"""
+    outside = workspace.parent / "outside.txt"
+    outside.write_text("x")
+    assert _safe_path("../outside.txt", SID, "full") == outside
+    (workspace / ".env").write_text("sk-real-secret")
+    with pytest.raises(ValueError, match="敏感文件"):
+        _safe_path(".env", SID, "full")
 
 
 def test_safe_path_rejects_sensitive_files(workspace, monkeypatch):
@@ -29,14 +43,14 @@ def test_safe_path_rejects_sensitive_files(workspace, monkeypatch):
     (workspace / ".env").write_text("MIMO_API_KEY=sk-real-secret")
     (workspace / ".git").mkdir()
     with pytest.raises(ValueError, match="敏感文件"):
-        _safe_path(".env")
+        _safe_path(".env", SID)
     with pytest.raises(ValueError, match="敏感文件"):
-        _safe_path(".git/config")
+        _safe_path(".git/config", SID)
     # 用环境变量覆写的自定义规则也生效
     monkeypatch.setattr(get_setting(), "sensitive_patterns", ["secret.txt"])
     (workspace / "secret.txt").write_text("nope")
     with pytest.raises(ValueError, match="敏感文件"):
-        _safe_path("secret.txt")
+        _safe_path("secret.txt", SID)
 
 
 def test_safe_path_rejects_sensitive_files_case_insensitive(workspace):
@@ -46,15 +60,15 @@ def test_safe_path_rejects_sensitive_files_case_insensitive(workspace):
     (workspace / "CONFIG").mkdir()
     (workspace / "CONFIG" / "MODELS.YAML").write_text("api_key: sk-secret")
     with pytest.raises(ValueError, match="敏感文件"):
-        _safe_path(".ENV")
+        _safe_path(".ENV", SID)
     with pytest.raises(ValueError, match="敏感文件"):
-        _safe_path("CONFIG/MODELS.YAML")
+        _safe_path("CONFIG/MODELS.YAML", SID)
 
 
 def test_safe_path_allows_normal_file(workspace):
     (workspace / "notes").mkdir()
     (workspace / "notes" / "a.md").write_text("ok")
-    assert _safe_path("notes/a.md") == workspace / "notes" / "a.md"
+    assert _safe_path("notes/a.md", SID) == workspace / "notes" / "a.md"
 
 
 class _Delta:
