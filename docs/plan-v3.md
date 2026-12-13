@@ -65,7 +65,9 @@ app/
 沿用 2.5 的两个端点(发消息 / 提交回答),只是 SSE 的 data: 里多一种事件:
 
 {"type": "plan", "session_id": "xxx", "steps": ["...", "..."]}
-## 3.5 任务清单
+## 3.5 任务清单（已归档，排期以 [plan.md](plan.md) 为准）
+
+> ⚠️ 本节是 2026-12 缩编前的原始切片，**不再作为待办**。v3 现存只有 `move_file` / `make_dir`（`plan.md` P1-5）；前端各项已由 [converge-web](https://github.com/deuord/Converge-web) 实现。原文留作细节参考。
 v3.0:文档处理工具集
 
 CSV 工具:read + summary(按月聚合)
@@ -112,4 +114,4 @@ md转HTML:对话"把 readme.md 转成 HTML" → agent 调 md_to_html → 生成 
 > 本节记录相对原规划的实际落地决策与偏差，随实现推进持续补充。
 > 每条按「原方案 → 后果 → 原因 → 现方案」记，编号连续，新决策往下追加。
 
-（本版本尚未实现，待补充。）
+（本版本未开始。按 [plan.md](plan.md)「八、文档分工」第 1 条，**不预写**实现记录；开工后再按四段式逐条追加。）
