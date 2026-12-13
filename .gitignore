@@ -25,6 +25,14 @@ logs/
 
 # Tooling caches
 .pytest_cache/
+# pytest 的临时工作目录(TEMP 不可写时会落在仓库根)
+pytest-of-*/
+.tmp/
+
+# coverage 产物(pytest-cov)
+.coverage
+.coverage.*
+htmlcov/
 
 # macOS
 .DS_Store

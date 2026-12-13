@@ -128,7 +128,7 @@ service/runtime.py:RuntimeSession 运行时数据结构(lock 会话锁 / message
 service/chat.py:传输无关。run_turn 追加用户消息 → 跑 ReAct → yield 事件;需要用户输入时把断点写进 session.pending 并结束本段;resume_turn 从断点续跑。代码里不允许出现 print / 任何传输层调用。实际落地为单数 chat.py(规划写 chat_service.py)
 cli.py(v1.0,已砍):CLI 路线取消,渲染层只做 FastAPI/SSE;其职责由 router/chat.py 承接
 router/chat.py(v1.1):HTTP + SSE 端点 POST /api/v1/chat → 调同一个 runner → 事件转 SSE data: 推回;实际落地为 router/ 目录(规划写 api/routes_chat.py),注册集中在 _register(),schema/sse 抽到 router/schema.py、router/sse.py
-obs.py(v2.0,规划项,当前未实现):log_event(type, **fields) 写 logs/metrics.jsonl + 内存计数,/api/metrics 聚合([见 1.6](plan-v1.md))
+obs.py(v2.0 已实现):log_event(type, **fields) 打 structlog JSON 到标准输出 + 线程安全内存计数,/api/metrics 聚合;不手写 metrics.jsonl(便于后期换 Prometheus,[见 1.6](plan-v1.md))
 ## 1.5 关键数据结构
 config/models.yaml
 default: mimo-v2.6-flash

@@ -46,6 +46,30 @@ class SessionOut(BaseModel):
     updated_at: datetime
 
 
+class ContextUsageOut(BaseModel):
+    """上下文占用:最近一次请求的输入 token / 模型窗口。window=None 时不显示百分比"""
+
+    tokens: int
+    window: int | None
+    ratio: float | None
+
+
+class SessionUsageOut(BaseModel):
+    """GET /api/v1/sessions/{id}/usage:状态条(轮次/步数/token/缓存命中/上下文)的数据源"""
+
+    session_id: str
+    turns: int
+    steps: int
+    prompt_tokens: int
+    completion_tokens: int
+    cached_tokens: int
+    total_tokens: int
+    cache_hit_rate: float
+    tokens_per_second: float | None
+    avg_latency_ms: float | None
+    context: ContextUsageOut
+
+
 class MessageOut(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 

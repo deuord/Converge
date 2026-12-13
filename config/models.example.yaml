@@ -6,20 +6,59 @@
 #   base_url:    OpenAI 兼容服务地址(火山引擎/DeepSeek/通义等各家的 v1 地址)
 #   model:       发给上游的真实模型名
 #   max_tokens:  可省略,省略用上游默认;reasoning 模型注意它限制思考预算
+#   context_window: 上下文窗口(token),输入框状态条「上下文占比」的分母;
+#                省略 = 不知道窗口,状态条只显示 token 数、不显示百分比(别猜)
+#   input_price: 元 / 百万 prompt token(缓存**未命中**部分;成本核算见 common/pricing.py)
+#   cached_input_price: 元 / 百万命中 prefix cache 的 prompt token;省略 = 按 input_price 算
+#   output_price:元 / 百万 completion token;供应商调价直接改这里,账本表不存价格
+#
+#   off_peak: 闲时价(可选,不配 = 全天同价)。一整套单价,不是折扣系数;
+#     timezone  按哪个时区的本地时间判定(默认 UTC)
+#     windows   HH:MM-HH:MM,左闭右开,支持跨零点("22:00-02:00")
+#     mode      include(默认)= windows 是**闲时**窗口;
+#               exclude = windows 是**高峰**窗口,其余时间全算闲时
+#               两种写法都存在:套餐型报价(凌晨打折)用 include,
+#               DeepSeek 型(工作日白天贵、其余便宜)只能用 exclude ——
+#               用 include 枚举"高峰之外"必然把周末白天算错
+#     days      只在这些星期几上判定 windows(ISO 1=周一 … 7=周日,空 = 每天);
+#               exclude 模式下不在 days 里的日子整天算闲时(周末即此情形)
+#     做不到:法定节假日。配置里没有日历,节假日只能保守按高峰价算,或那几天手改配置
+#
+# 下面两个模型的价格与窗口抄自官方定价页(2026-12-13),仅作真实填法演示;
+# 供应商调价后请自行更新,账本只存 usage,成本按查询时刻的价格算。
 
 default: mimo-v2.6-flash
 
 models:
-  - name: mimo-v2.6-flash
+  - name: mimo-v2.6-flash            # 小米 MiMo:context 1M,最大输出 128K,全天同价
     provider: mimo
     api_key: ${MIMO_API_KEY}
     base_url: https://api.xiaomimimo.com/v1
     model: mimo-v2.6-flash
+    context_window: 1000000
+    input_price: 1.0               # 缓存未命中 1 元 / 百万
+    cached_input_price: 0.02       # 缓存命中 0.02 元 / 百万
+    output_price: 2.0
 
-  - name: DeepSeek-V4.1-Flash-1017
+  - name: DeepSeek-V4.1-Flash-1017   # 别名可自取;官方 model 名是 deepseek-flash
     provider: deepseek
     api_key: ${DEEPSEEK_API_KEY}
     base_url: https://api.deepseek.com
-    model: deepseek-flash
+    model: deepseek-flash          # DeepSeek-V4.1-Flash-1017 是版本号,不是 model 参数
+    context_window: 1000000        # 最大输出 384K
+    # 高峰价写在这里(官方:高峰 = 北京时间工作日 9:00-12:00、14:00-18:00,
+    # 不含法定节假日;其余时间含周末全天为闲时,闲时价 = 高峰价的一半)
+    input_price: 2.0
+    cached_input_price: 0.04
+    output_price: 8.0
+    off_peak:
+      timezone: Asia/Shanghai
+      mode: exclude                # windows 里是高峰,其余时间为闲时
+      days: [1, 2, 3, 4, 5]        # 高峰只出现在工作日
+      windows: ["09:00-12:00", "14:00-18:00"]
+      input_price: 1.0
+      cached_input_price: 0.02
+      output_price: 4.0
+
     # max_tokens 可选:配了才会触发 runner 的截断检测(finish_reason == "length"),
     # 不配用上游默认。防单次回复跑飞的场景配上,例如 4096

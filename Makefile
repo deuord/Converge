@@ -1,4 +1,4 @@
-.PHONY: help upgrade rev down down-to current history sql
+.PHONY: help upgrade rev down down-to current history sql test cov
 
 # 真正的实现在 migrate.py（跨平台），这里只做兼容壳，
 # 让 mac/Linux 用户和 README 里的 make <target> 习惯继续可用。
@@ -15,6 +15,8 @@ help:
 	@echo "make current          # 看当前版本"
 	@echo "make history          # 看迁移历史"
 	@echo "make sql              # 预览将执行的SQL(不落库)"
+	@echo "make test             # 跑测试"
+	@echo "make cov              # 跑测试 + 覆盖率"
 
 upgrade:
 	uv run python migrate.py upgrade
@@ -33,6 +35,12 @@ history:
 
 sql:
 	uv run python migrate.py sql
+
+test:
+	uv run pytest -q
+
+cov:
+	uv run pytest -q --cov --cov-report=term-missing
 
 down-to:
 ifeq ($(v),)

@@ -134,6 +134,9 @@ async def _react(
 
     calls_list = pending_calls
     i = call_start
+    # 本轮 LLM 的用量回调收在这里。定义在循环外:lambda 捕获循环内变量会晚绑定
+    # (ruff B023),下一轮把上一轮的账记成本轮。
+    usage_rows: list[tuple] = []
     try:
         for step in range(step_start, max_steps + 1):
             if calls_list is None:
@@ -142,10 +145,12 @@ async def _react(
                 # 不是正常完成——直接跳过工具阶段,由收尾把截断情况告知用户
                 buf: dict[int, dict[str, str]] = {}
                 truncated = False
+                usage_rows.clear()  # 上一轮的账已落库,这里重新收;一轮可能多次调用,列表按轮清
                 async for delta, finish_reason in chat_stream(
                     session.messages,
                     model=model,
                     tools=registry.definitions,  # 一份注册表两用:这里给模型看
+                    on_usage=lambda m, u, l: usage_rows.append((m, u, l)),
                 ):
                     if delta.content:
                         content += delta.content
@@ -154,7 +159,24 @@ async def _react(
                         calls.buffer_tool_calls(buf, delta.tool_calls)
                     if finish_reason == "length":
                         truncated = True  # 输出被 max_tokens 截断,不算正常完成
-
+                # 记账是旁路:失败只警告,不能把已经生成完的回答打成 500/502。
+                # 这里 rollback 是安全的——本轮用户消息/工具消息都已逐条提交过。
+                try:
+                    for m_name, u, lat in usage_rows:
+                        store.record_llm_call(
+                            session.session_id,
+                            m_name,
+                            step=step,
+                            latency_ms=lat,
+                            prompt_tokens=u.prompt,
+                            cached_tokens=u.cached,
+                            completion_tokens=u.completion,
+                            total_tokens=u.total,
+                        )
+                    db.commit()
+                except Exception as usage_err:  # noqa: BLE001
+                    db.rollback()
+                    logger.warning("llm_usage_persist_failed", error=str(usage_err))
                 if truncated:
                     # 必须**在 parse 之前** break——被截断时模型常常正输出到 tool_call
                     # 的 arguments JSON 中间,parse_tool_calls 会抛错被外层吞成 502 裸文本。
@@ -174,13 +196,19 @@ async def _react(
                 # 本步正文(模型调工具前说的话)必须一并落库,落完立即清空 content,
                 # 否则多步下第 1 步的文本会粘到第 2 步,历史和前端不一致。
                 store.append_message(
-                    model, session.session_id, role="assistant",
-                    content=content or None, tool_calls=calls_list,
+                    model,
+                    session.session_id,
+                    role="assistant",
+                    content=content or None,
+                    tool_calls=calls_list,
                 )
-                session.messages.append({
-                    "role": "assistant", "content": content or None,
-                    "tool_calls": api_calls,
-                })
+                session.messages.append(
+                    {
+                        "role": "assistant",
+                        "content": content or None,
+                        "tool_calls": api_calls,
+                    }
+                )
                 content = ""
                 # 立即提交:后面任何工具炸了,模型的调用意图也已经落库
                 db.commit()
@@ -204,7 +232,9 @@ async def _react(
                         "step": step,
                         "call_index": i,
                         "calls": calls_list,  # 存整批 calls,恢复时直接从 call_index+1 续,不反解析历史
-                        "tool_call_id": c["id"],  # 关联键,兼作回执校验(迟到/重发/串题都靠它挡)
+                        "tool_call_id": c[
+                            "id"
+                        ],  # 关联键,兼作回执校验(迟到/重发/串题都靠它挡)
                         "name": c["name"],
                         "args": c["arguments"],
                         "created_at": time.time(),
@@ -212,7 +242,12 @@ async def _react(
                         "model": model,
                     }
                     _save_pending(store, db, session, pending)
-                    log_event("confirm", session_id=session.session_id, action="requested", cmd=pending["args"].get("cmd"))
+                    log_event(
+                        "confirm",
+                        session_id=session.session_id,
+                        action="requested",
+                        cmd=pending["args"].get("cmd"),
+                    )
                     # 断点接管了当前及后续 call:不当成"中断丢结果"补占位,
                     # resume 会按顺序补 tool 消息;这里清空避免 finally 抢先写占位。
                     unpaired = set()
@@ -242,7 +277,12 @@ async def _react(
                         "model": model,
                     }
                     _save_pending(store, db, session, pending)
-                    log_event("ask_user", session_id=session.session_id, action="requested", question=pending["args"].get("question"))
+                    log_event(
+                        "ask_user",
+                        session_id=session.session_id,
+                        action="requested",
+                        question=pending["args"].get("question"),
+                    )
                     unpaired = set()  # 断点接管,resume 会补 tool 消息
                     yield AskUserEvent(
                         step=step,
@@ -279,19 +319,27 @@ async def _react(
                     tool_content = f"工具执行失败: {tool_err!s}"
 
                 # 不管成功失败,**必须**给每个 tool_call_id 塞一条 tool 消息
-                session.messages.append({
-                    "role": "tool",
-                    "tool_call_id": c["id"],
-                    "content": tool_content,
-                })
+                session.messages.append(
+                    {
+                        "role": "tool",
+                        "tool_call_id": c["id"],
+                        "content": tool_content,
+                    }
+                )
                 store.append_message(
-                    model, session.session_id, role="tool",
-                    content=tool_content, tool_call_id=c["id"],
+                    model,
+                    session.session_id,
+                    role="tool",
+                    content=tool_content,
+                    tool_call_id=c["id"],
                 )
                 db.commit()  # 每条 tool 消息单独提交,一条失败不连累已成功的
                 unpaired.discard(c["id"])
                 yield ToolCallEvent(
-                    step=step, name=c["name"], args=c["arguments"], result=tool_content,
+                    step=step,
+                    name=c["name"],
+                    args=c["arguments"],
+                    result=tool_content,
                 )
                 i += 1
 
@@ -335,12 +383,19 @@ async def _react(
         for cid in unpaired:
             try:
                 store.append_message(
-                    model, session.session_id, role="tool",
-                    content="（中断，未执行）", tool_call_id=cid,
+                    model,
+                    session.session_id,
+                    role="tool",
+                    content="（中断，未执行）",
+                    tool_call_id=cid,
                 )
                 db.commit()
             except Exception as placeholder_err:  # noqa: BLE001
-                logger.error("tool_placeholder_failed", tool_call_id=cid, error=str(placeholder_err))
+                logger.error(
+                    "tool_placeholder_failed",
+                    tool_call_id=cid,
+                    error=str(placeholder_err),
+                )
                 try:
                     db.rollback()
                 except Exception as rb_err:  # noqa: BLE001
@@ -398,7 +453,9 @@ async def run_turn(
 
         # v2.1:上个断点没回答完,不许插新消息(plan §2.5)
         if _load_pending(store, session) is not None:
-            yield ErrorEvent(code=CODE_BAD_REQUEST, message="还有待处理的确认/提问,请先回答")
+            yield ErrorEvent(
+                code=CODE_BAD_REQUEST, message="还有待处理的确认/提问,请先回答"
+            )
             return
 
         # 用户消息先落库再调 LLM:LLM 挂了用户说过的话也不能丢
@@ -412,9 +469,7 @@ async def run_turn(
             store.save_title(session.session_id, _session_title(user_text))
             db.commit()
 
-        async with aclosing(
-            _react(db, session, model, step_start=1)
-        ) as gen:
+        async with aclosing(_react(db, session, model, step_start=1)) as gen:
             async for ev in gen:
                 yield ev
 
@@ -431,15 +486,18 @@ async def resume_turn(
             yield ErrorEvent(code=CODE_BAD_REQUEST, message="没有待回答的断点")
             return
         # 关联键就是 tool_call_id:迟到/重发/串题都在这挡住
-        if (
-            answer.get("tool_call_id") != pending.get("tool_call_id")
-            or answer.get("kind") != pending.get("kind")
-        ):
-            yield ErrorEvent(code=CODE_BAD_REQUEST, message="断点不匹配（可能已回答或已过期）")
+        if answer.get("tool_call_id") != pending.get("tool_call_id") or answer.get(
+            "kind"
+        ) != pending.get("kind"):
+            yield ErrorEvent(
+                code=CODE_BAD_REQUEST, message="断点不匹配（可能已回答或已过期）"
+            )
             return
 
         # v2.4 观测:人机交互等待时长 + 回答分布
-        wait_ms = round((time.time() - pending.get("created_at", time.time())) * 1000, 1)
+        wait_ms = round(
+            (time.time() - pending.get("created_at", time.time())) * 1000, 1
+        )
         log_event(
             pending.get("kind", "unknown"),
             session_id=session.session_id,
@@ -498,19 +556,26 @@ async def resume_turn(
             result_text = f"未知的断点类型:{kind}"
 
         # 补上断点那条 call 的 tool 消息;id 必须和 pending 的 call 一致,否则 400
-        session.messages.append({
-            "role": "tool",
-            "tool_call_id": pending["tool_call_id"],
-            "content": result_text,
-        })
+        session.messages.append(
+            {
+                "role": "tool",
+                "tool_call_id": pending["tool_call_id"],
+                "content": result_text,
+            }
+        )
         store.append_message(
-            use_model, session.session_id, role="tool",
-            content=result_text, tool_call_id=pending["tool_call_id"],
+            use_model,
+            session.session_id,
+            role="tool",
+            content=result_text,
+            tool_call_id=pending["tool_call_id"],
         )
         db.commit()
         yield ToolCallEvent(
-            step=pending["step"], name=pending["name"],
-            args=pending["args"], result=result_text,
+            step=pending["step"],
+            name=pending["name"],
+            args=pending["args"],
+            result=result_text,
         )
 
         if cancelled:
@@ -521,7 +586,9 @@ async def resume_turn(
         # 从 call_index+1 继续:之前的 call 结果已在库里,绝不重跑
         async with aclosing(
             _react(
-                db, session, use_model,
+                db,
+                session,
+                use_model,
                 step_start=pending["step"],
                 pending_calls=pending["calls"],
                 call_start=pending["call_index"] + 1,

@@ -1,16 +1,83 @@
 import os
 import re
+from datetime import time
 from functools import lru_cache
 from pathlib import Path
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import yaml
 from dotenv import load_dotenv
-from pydantic import BaseModel
+from pydantic import BaseModel, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 _VAR_PATTERN = re.compile(r"\$\{(\w+)\}")
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 MODELS_YAML = PROJECT_ROOT / "config" / "models.yaml"
+
+class OffPeakPrice(BaseModel):
+    """闲时(低价时段)单价:窗口按 timezone 的**本地**时间判定
+
+    真实报价是"标准价 / 闲时价"两整套,所以这里给一整套价而不是折扣系数——
+    折扣系数表达不了"只有输入打折、输出不打折"这种政策。
+
+    windows 形如 ["00:30-08:30"],支持跨零点("22:00-02:00")。
+    语义由 mode 决定(两种报价方式都存在,不能只支持一种):
+      - include(默认):windows 是**闲时**窗口(如"00:30-08:30 打折");
+      - exclude:windows 是**高峰**窗口,其余时间全是闲时。DeepSeek 就是这种
+        ("工作日 9-12 / 14-18 高峰,其余全闲时")——硬套 include 会把周末白天
+        算成高峰价,正好算反。
+
+    days 只在这些星期几上判定 windows(ISO:1=周一 … 7=周日;空 = 每天)。
+    exclude 模式下不在 days 里的日子整天算闲时(周末即此情形)。
+    做不到的:中国法定节假日——配置里没有日历,节假日只能保守按高峰价算,
+    或者那几天手动改配置(小账本不值得内置节假日表)。
+    """
+
+    timezone: str = "UTC"
+    mode: str = "include"
+    days: list[int] = []
+    windows: list[str] = []
+    input_price: float = 0.0
+    cached_input_price: float | None = None
+    output_price: float = 0.0
+
+    # 配置错误要在启动时就炸,而不是等账单对不上才发现
+    @field_validator("windows")
+    @classmethod
+    def _check_windows(cls, specs: list[str]) -> list[str]:
+        for spec in specs:
+            try:
+                start_s, _, end_s = spec.partition("-")
+                time.fromisoformat(start_s)
+                time.fromisoformat(end_s)
+            except ValueError as exc:
+                raise ValueError(f"窗口格式应为 HH:MM-HH:MM,实际 {spec!r}") from exc
+        return specs
+
+    @field_validator("mode")
+    @classmethod
+    def _check_mode(cls, mode: str) -> str:
+        if mode not in {"include", "exclude"}:
+            raise ValueError(f"mode 只能是 include / exclude,实际 {mode!r}")
+        return mode
+
+    @field_validator("days")
+    @classmethod
+    def _check_days(cls, days: list[int]) -> list[int]:
+        for d in days:
+            if not 1 <= d <= 7:
+                raise ValueError(f"days 用 ISO 星期(1=周一 … 7=周日),实际 {d!r}")
+        return days
+
+    @field_validator("timezone")
+    @classmethod
+    def _check_timezone(cls, name: str) -> str:
+        try:
+            ZoneInfo(name)
+        except ZoneInfoNotFoundError as exc:
+            raise ValueError(f"未知时区: {name!r}") from exc
+        return name
+
 
 class ModelConfig(BaseModel):
     """单个模型的连接配置(yaml 里 models 列表的一项)"""
@@ -22,6 +89,18 @@ class ModelConfig(BaseModel):
     # 本次回复最多生成多少 token;None = 不传,用上游默认。
     # 设了它 runner 的截断检测(finish_reason == "length")才会真正触发
     max_tokens:int | None = None
+    # 上下文窗口大小(token):状态条的"上下文占比" = 上一轮请求的 prompt ÷ 它。
+    # None = 不知道(不显示百分比)——别猜,猜错比不显示更糟
+    context_window: int | None = None
+    # 计价:元 / 百万 token(供应商报价的单位)。写进 yaml 而不是代码里,
+    # 调价只改配置;留 0 = 未配置,成本视图会把该模型标成 unpriced 而不是假装免费
+    input_price: float = 0.0
+    # 缓存命中(prefix cache read)部分的输入单价:命中通常便宜一个数量级。
+    # None = 供应商没单独报价,命中部分按 input_price 计(不假装有折扣)
+    cached_input_price: float | None = None
+    output_price: float = 0.0
+    # 闲时价(可选):不配 = 全天同价
+    off_peak: OffPeakPrice | None = None
 
 class Setting(BaseSettings):
     """全局配置:default 指向 models 里某一项的 name"""

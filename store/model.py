@@ -3,6 +3,7 @@ from datetime import UTC, datetime
 from sqlalchemy import (
     BigInteger,
     DateTime,
+    Float,
     ForeignKey,
     Identity,
     Index,
@@ -24,13 +25,20 @@ def _utcnow() -> datetime:
 class Base(DeclarativeBase):
     pass
 
+
 class TimestampMixin:
     """所有业务表统一七件套:created_at / updated_at / created_user_nickname / updated_user_nickname /created_user_id / updated_user_id / deleted_at
     公司规范,一张业务表都不能漏。
     对应 Go 里 GORM 的 gorm.Model + 审计字段 + gorm.DeletedAt
     deleted_at vs deleted(0/1):选 deleted_at,因为能审计"什么时候删的"
     """
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=_utcnow, comment="创建时间，utc")
+
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        default=_utcnow,
+        comment="创建时间，utc",
+    )
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
         nullable=False,
@@ -56,6 +64,7 @@ class TimestampMixin:
         comment="软删除时间,UTC;NULL=存活,非 NULL=已删除",
     )
 
+
 class SessionRow(Base, TimestampMixin):
     """会话表:一个 SessionRow = 一串消息 + 可能的断点
 
@@ -63,6 +72,7 @@ class SessionRow(Base, TimestampMixin):
       - 上生产的对话产品全是独立消息表,支持分页/编辑/搜索
       - pending 是回合级断点,一个会话同时只有一份,整存整取,留这里合理
     """
+
     __tablename__ = "session"
     id: Mapped[int] = mapped_column(BigInteger, Identity(always=True), primary_key=True)
 
@@ -110,7 +120,6 @@ class Message(Base, TimestampMixin):
     # content:消息正文。assistant 有 tool_calls 时 content 可能为空字符串
     content: Mapped[str | None] = mapped_column(Text, nullable=True)
 
-
     # 模型
     model: Mapped[str | None] = mapped_column(String(64), nullable=True)
 
@@ -129,6 +138,7 @@ class Message(Base, TimestampMixin):
     __table_args__ = (
         UniqueConstraint("session_id", "seq", name="uq_messages_session_seq"),
     )
+
 
 class RecentFile(Base, TimestampMixin):
     """最近访问记录:read/write/edit 成功时记一条"""
@@ -162,4 +172,43 @@ class RecentFile(Base, TimestampMixin):
 
     __table_args__ = (
         Index("idx_recent_files_session_accessed", "session_id", "accessed_at"),
+    )
+
+
+class LlmCall(Base, TimestampMixin):
+    """每次 LLM 调用的用量账本:token + 延迟,一行一次调用
+
+    为什么独立表而不是给 message 加列:一次回合可能调多次 LLM(ReAct 多步),
+    message 只有一条 assistant,token 却是 3 次调用之和——想按调用查成本就拆表。
+    cost 不落库:价格随供应商变动,存下来就是历史快照,查询时用 models.yaml 现价算
+    (见 common/pricing.py),这样调价不用回填数据。
+    """
+
+    __tablename__ = "llm_call"
+
+    id: Mapped[int] = mapped_column(BigInteger, Identity(always=True), primary_key=True)
+
+    session_id: Mapped[str] = mapped_column(
+        String(24),
+        ForeignKey("session.session_id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    # models.yaml 里的别名,不是上游全名:别名是"我们这一侧"的概念,换供应商不用改账本
+    model: Mapped[str] = mapped_column(String(64), nullable=False)
+
+    # 第几步 ReAct(从 1 开始),便于定位"哪一步最烧钱"
+    step: Mapped[int] = mapped_column(Integer, nullable=False)
+
+    prompt_tokens: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    # prompt 里命中 prefix cache 的部分(⊂ prompt_tokens):命中单价远低于未命中,
+    # 不记这一列就永远算不出真实成本,也看不出"改 prompt 前缀导致命中率掉"这类回归
+    cached_tokens: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    completion_tokens: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    total_tokens: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    # 端到端延迟(毫秒):从 create 前到流结束。NULL = 老数据/未采到
+    latency_ms: Mapped[float | None] = mapped_column(Float, nullable=True)
+
+    __table_args__ = (
+        Index("idx_llm_call_session", "session_id"),
+        Index("idx_llm_call_created", "created_at"),
     )

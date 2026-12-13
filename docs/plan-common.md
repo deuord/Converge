@@ -27,11 +27,30 @@ LLM 重试策略(llm/chat_stream.py 层,自动):
 
 token 计数:OpenAI 协议流式默认不回 usage,要带 stream_options={"include_usage": True},末尾 chunk 里取(DeepSeek 兼容)
 
+> **2026-12 现状（P0-1 已完成）**：`include_usage` 已打开，末帧 usage 已接住 —— `llm/chat_stream.py` 在末尾空 choices chunk 里记
+> `log_event("llm_usage", prompt/completion/total_tokens)` + `add_metric("llm_tokens_total")`，`finally` 里算延迟。
+> 落库走 `on_usage` 回调交给 service 层（LLM 层不 import store，保持分层；async 生成器的 return 值 `async for` 拿不到）。
+> `llm_call` 表一行一次调用，`GET /api/metrics/usage` 出 today / by_model / by_day + 成本；
+> 价格在 `models.yaml`（元/百万 token），账本不存价格、查询时按现价算。计价三个维度：
+> ① 输入分缓存未命中 `input_price` / 命中 `cached_input_price`（`llm/usage.py` 把 OpenAI 的
+> `prompt_tokens_details.cached_tokens` 与 DeepSeek 的 `prompt_cache_hit_tokens` 归一成 `TokenUsage.cached`）；
+> ② 闲时价 `off_peak`（时区 + 左闭右开窗口，支持跨零点）——是一整套独立单价，不是折扣系数；
+> 窗口语义两种：`mode: include`（windows 是闲时窗口）与 `mode: exclude`（windows 是高峰窗口、其余全闲时）；
+> `days` 限定窗口只在某些星期生效。DeepSeek 的「工作日 9-12 / 14-18 高峰，其余含周末全闲时」
+> 只能用 exclude 表达——用 include 枚举高峰之外必然把周末白天算成高峰价。法定节假日没有日历，忽略；
+> ③ 成本按查询时刻的价格算，所以调价不影响历史账本口径。
+> 未配价格的模型列进 `unpriced_models` —— 成本是"不知道"，不是"免费"。
+>
+> 会话级用量视图：`GET /api/v1/sessions/{id}/usage`（前端输入框下方状态条用）——轮次 = 会话里 user 消息数，
+> 步数 = `llm_call` 行数（一次提问可能多步 ReAct）；上下文占比 = **最近一次**调用的 prompt ÷ `context_window`
+> （累计 prompt 会重发历史，直接累加是假数）。`context_window` 没配就只显示 token、不画环——不猜窗口。
+> tok/s 现口径 = completion ÷ 累计 latency，含首字等待，属端到端速度；TTFT 采集留给 P1-8。
+
 obs.py 同时暴露内存计数器(会话数、回合数、tool_call 数、错误数、LLM 累计 token、平均延迟),供聚合端点 GET /api/metrics 查询。后期可替换为 Prometheus/Grafana 监控面板([见后期迭代规划](plan-common.md))。
 
-v1 缺口(当前未实现,计划在 v2.0 补上):chat_stream 的耗时/token 记录接入 log_event(tools 参数 / delta yield / usage 拿取残局同步修完);遗留项 app/chat.py(非流式 + 自带 print、无任何引用)计划于 v2.4 清理
+v1 缺口(v2.0 已补):chat_stream 的耗时/token 已接 log_event;遗留项 app/chat.py 已删除(仓库根目录无 app/ 包)
 
-调试收益:ReAct 多步出问题时,structlog 标准输出直接 grep 每步耗时与成败;简历表述:"设计 LLM 应用全链路可观测性:结构化 JSON 日志 + 内存计数器聚合,量化 token 成本、回合延迟、工具调用成功率"
+调试收益:ReAct 多步出问题时,structlog 标准输出直接 grep 每步耗时与成败;对外表述:"设计 LLM 应用全链路可观测性:结构化 JSON 日志 + 内存计数器聚合,量化 token 成本、回合延迟、工具调用成功率"
 
 ## 六、工程质量与开源规范（横切全程）
 开源标准:不只是"能跑通",而是 clone 即用、可测试、命令能安全执行、别人能接手。工程质量项分散到各版本落地,不单独成版本。
@@ -40,7 +59,8 @@ v1 缺口(当前未实现,计划在 v2.0 补上):chat_stream 的耗时/token 记
 | --- | --- | --- |
 | 测试 | pytest:单测(runner 循环 / registry / 工具 / config)+ 集成测试(端到端一个回合) | 每版验收前补对应测试 |
 | 代码质量 | ruff(lint+format)+ mypy + pre-commit | 立即补(v2 收尾前接上),全程跑 |
-| CI/CD | GitHub Actions:push / PR 跑 ruff + mypy + pytest | 立即补(v2 收尾前接上) |
+| CI/CD | GitHub Actions:push / PR 跑 ruff + mypy + pytest | P0-4（随部署一起做） |
+| 容器化 / 上线 | 应用 Dockerfile + 一条 GitHub Actions CI + 一次公网部署（README 挂 demo 地址） | P0-4（半天） |
 | 文档 | README(亮点+架构图+benchmark+demo GIF)/ LICENSE(MIT)/ CONTRIBUTING / CHANGELOG / ARCHITECTURE / ADR | LICENSE+README 在 v1,其余随版本补 |
 | 安全 | 命令危险检测 + 路径逃逸防护 + prompt 注入防护 | v2.1 起,持续迭代 |
 | 开箱即用 | models.example.yaml + .env.example + 三步快速开始 | v1 |
@@ -51,10 +71,10 @@ v1 缺口(当前未实现,计划在 v2.0 补上):chat_stream 的耗时/token 记
 工具链:pytest + ruff(lint/format)+ mypy + pre-commit;GitHub Actions 在 push/PR 必跑
 ### 6.2 文档(开源门面)
 README.md:介绍、特性、架构图、三步快速开始、截图/GIF
-README 技术亮点 + 架构图:mermaid 架构图讲清 runner 传输无关 / ReAct 循环 / 存储分层(三端共用、PostgreSQL(pgvector)+ Alembic 迁移、可观测);亮点列表直击面试考点
+README 技术亮点 + 架构图:mermaid 架构图讲清 runner 传输无关 / ReAct 循环 / 存储分层(三端共用、PostgreSQL(pgvector)+ Alembic 迁移、可观测);亮点列表对准真实技术追问
 benchmark 数字:README 放指标表(Eval 成功率、平均 token 成本、平均延迟、RAG 检索精度),让效果可量化、一眼看懂
 demo GIF:README 顶部 10 秒 gif(整理文件夹完整流程),展示"会说也会做"
-架构决策记录(ADR)见各版本 plan 的实现记录——为什么放弃 WebSocket 改 HTTP + SSE(回合断点 + 新请求续跑,已写在 6.6 与 plan-v1 实现记录 09,含选型错误复盘)、为什么 pgvector 而非 Chroma / sqlite-vec、为什么 runner 传输无关;面试官一眼看出"懂权衡、会做决策"
+架构决策记录(ADR)见各版本 plan 的实现记录——为什么放弃 WebSocket 改 HTTP + SSE(回合断点 + 新请求续跑,已写在 6.6 与 plan-v1 实现记录 09,含选型错误复盘)、为什么 pgvector 而非 Chroma / sqlite-vec、为什么 runner 传输无关——一眼看出"懂权衡、会做决策"
 LICENSE(MIT):没有它等于"保留所有权利",别人不能合法用
 CONTRIBUTING.md:环境搭建、代码规范、提交流程
 CHANGELOG.md:按语义化版本记变更

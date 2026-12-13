@@ -6,7 +6,7 @@ from sqlalchemy.orm import Session
 
 from common.pagination import PageQuery, page_data, page_query
 from common.response import CODE_NOT_FOUND, AppError, ok
-from router.schema import MessageOut, SessionOut
+from router.schema import MessageOut, SessionOut, SessionUsageOut
 from service.session import SessionService
 from store.db import get_db
 
@@ -17,6 +17,7 @@ def _register():
     router.add_api_route("/api/v1/sessions", create, methods=["POST"])
     router.add_api_route("/api/v1/sessions", list, methods=["GET"])
     router.add_api_route("/api/v1/sessions/{session_id}/messages", list_messages, methods=["GET"])
+    router.add_api_route("/api/v1/sessions/{session_id}/usage", usage, methods=["GET"])
     router.add_api_route("/api/v1/sessions/{session_id}", delete, methods=["DELETE"])
 
 
@@ -49,6 +50,14 @@ def list_messages(
         raise AppError(CODE_NOT_FOUND, f"session 不存在或已删除: {session_id}")
     items, total = svc.list_messages(session_id, q)
     return ok(page_data([MessageOut.model_validate(r).model_dump(mode="json") for r in items], total, q))
+
+
+def usage(
+    session_id: str, db: Annotated[Session, Depends(get_db)]
+) -> dict:
+    """会话累计用量:前端输入框下方状态条(轮次/步数/token/缓存命中率/上下文占比)"""
+    data = SessionService(db).usage(session_id)
+    return ok(SessionUsageOut.model_validate(data).model_dump(mode="json"))
 
 
 def delete(

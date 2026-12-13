@@ -10,6 +10,7 @@ from openai import AsyncOpenAI
 
 from common.obs import add_metric, log_event, now_monotonic
 from config.setting import get_setting
+from llm.usage import TokenUsage, from_sdk_usage
 
 logger = structlog.get_logger(__name__)
 
@@ -30,6 +31,7 @@ class LLMError(Exception):
     对外只暴露安全话术,原始异常文本只进日志——上游错误里可能带 api_key、
     请求体片段,原样回灌 SSE 会泄漏。runner 据此码转 502,其余异常转 500。
     """
+
 
 # ---------------- client 仓库:每个模型一个实例,建一次用到进程结束 ----------------
 # AsyncOpenAI 内部包着 httpx.AsyncClient = 一层连接池,复用 = TCP/TLS 握手只做一次。
@@ -72,11 +74,16 @@ async def close_clients() -> None:
     _clients.clear()
 
 
-async def chat_stream(messages, model=None, tools=None):
+async def chat_stream(messages, model=None, tools=None, on_usage=None):
     """流式调 LLM,逐段 yield delta 对象(async 生成器)
 
-    model: models.yaml 里的模型别名,None 用默认模型
-    tools: OpenAI function 定义列表,传给 API 让模型能发起 tool_calls(v2.3 用)
+    model:   models.yaml 里的模型别名,None 用默认模型
+    tools:   OpenAI function 定义列表,传给 API 让模型能发起 tool_calls(v2.3 用)
+    on_usage: 流结束后回调 on_usage(模型别名, TokenUsage, latency_ms),用于 token 落库。
+             用回调而不是 yield/return 的原因:async 生成器的返回值 async for 拿不到;
+             LLM 层也不该 import store(分层 + 单测要连库)。上游没发 usage chunk
+             (断流/供应商不支持)时不回调——宁可少一行账,也不写 total=0 的假账。
+             TokenUsage.cached 是命中 prefix cache 的输入 token,成本按它打折。
     """
 
     # ---------------- client:从模块级缓存取,不再每次新建 ----------------
@@ -86,6 +93,7 @@ async def chat_stream(messages, model=None, tools=None):
     client = _get_client(mcfg)
     started = now_monotonic()  # v2.4 观测:LLM 调用延迟从 create 前算起
     usage_total = 0  # 末尾 usage chunk 里的总 token,流结束后记入计数
+    usage: TokenUsage | None = None
 
     # ---------------- create:对应 POST /v1/chat/completions 的请求体 ----------------
     # 常用参数(v1.0 用到的 + 之后会用到的,都在这认识一遍):
@@ -153,15 +161,19 @@ async def chat_stream(messages, model=None, tools=None):
                 # 之前直接 continue 丢掉了——token 用量是计费/观测的关键数据,
                 # 这里至少记进日志,将来接 metrics(plan §1.6)也有出口。
                 if getattr(chunk, "usage", None) is not None:
-                    usage_total = chunk.usage.total_tokens or 0
+                    # 归一成 TokenUsage:缓存命中字段各家名字不同,见 llm/usage.py
+                    usage = from_sdk_usage(chunk.usage)
+                    usage_total = usage.total
                     log_event(
                         "llm_usage",
                         model=mcfg.name,
-                        prompt_tokens=chunk.usage.prompt_tokens,
-                        completion_tokens=chunk.usage.completion_tokens,
-                        total_tokens=usage_total,
+                        prompt_tokens=usage.prompt,
+                        cached_tokens=usage.cached,
+                        completion_tokens=usage.completion,
+                        total_tokens=usage.total,
+                        cache_hit_rate=usage.cache_hit_rate,
                     )
-                    add_metric("llm_tokens_total", usage_total)
+                    add_metric("llm_tokens_total", usage.total)
                 continue
             choice = chunk.choices[0]
             yield choice.delta, choice.finish_reason
@@ -169,8 +181,13 @@ async def chat_stream(messages, model=None, tools=None):
         # v2.4 观测:每次 LLM 调用的延迟 + token 记账(plan-common §1.6)。
         # close 失败不能掩盖原始异常(502/500 分类依赖它),自己吞掉记日志。
         latency_ms = round((now_monotonic() - started) * 1000, 1)
-        log_event("llm_call", model=mcfg.name, latency_ms=latency_ms, total_tokens=usage_total)
+        log_event(
+            "llm_call", model=mcfg.name, latency_ms=latency_ms, total_tokens=usage_total
+        )
         add_metric("llm_latency_ms_total", latency_ms)
+        # usage 为 None = 上游没发 usage chunk(断流/供应商不支持),不写假账
+        if on_usage is not None and usage is not None:
+            on_usage(mcfg.name, usage, latency_ms)
         try:
             await stream.close()
         except Exception as close_err:  # noqa: BLE001

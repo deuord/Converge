@@ -22,12 +22,22 @@ dev = [
     "httpx>=0.27",
     "pre-commit>=4.7.0",
     "pytest>=8.0",
+    "pytest-cov>=6.0",
     "ruff>=0.17.3",
 ]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["."]
+
+[tool.coverage.run]
+# 只统计应用代码:migrations 是施工记录,tests 自己不算
+source = ["common", "config", "llm", "router", "service", "store", "tool"]
+branch = true
+
+[tool.coverage.report]
+show_missing = true
+skip_covered = false
 
 [tool.ruff]
 # alembic 生成物是"施工记录",不该被格式化/改写(改了会和已应用的迁移对不上)

@@ -1,30 +1,140 @@
 # Converge 开发方案
+
+> **2026-12 重排说明**：本文件原先按「工程完整性」排序 —— v3 文档工具 → v4 RAG → v5 桌面壳。
+> 现按「产品能力缺口 × 投入产出比」重排：**Eval 与 RAG 提前、文档工具缩编、桌面壳暂缓**。
+> 各 `plan-v*.md` 的历史规划原样保留，只调整执行顺序与范围，不删历史（链接见文末索引）。
+> **台账基准**：以下「已实现」全部对照 `bb36d36`（2026-12-13）读了源码；未亲自复跑的部分单独标注。
+> **范围**：本文件只谈项目本身（范围 / 优先级 / 里程碑）。个人职业规划不进仓库。
+
 ## 一、项目定位
-桌面本地任务助手。打字下指令 → LLM 理解 → 自主规划步骤 → 调用工具执行(操作文件、跑命令、处理文档)。
 
-定位:开源项目,按生产级标准建设(测试 / CI / 文档 / 安全齐备),不做练手级妥协。
+桌面本地任务助手：打字下指令 → LLM 理解 → 自主规划步骤 → 调用工具执行（操作文件、跑命令、处理文档）。
 
-分五个版本迭代,第一版只做对话,第二版加 ReAct 循环+文件+命令执行,第三版补文档处理打通三个验收场景,第四版加检索(RAG)+上下文工程+效果评估(Eval),第五版打包成桌面应用、三端(CLI / Web / 桌面 app)收口。后期主线(Go LLM 网关 / ERP agent)另起版本规划,不在本方案展开。
+开源项目，按生产级标准建设。**工程台账只写已做到的**：
 
-## 二、版本路线总览
-| 版本 | 主题 | 验收场景 |
+| 项 | 状态 |
+| --- | --- |
+| 测试 | ✅ pytest 17 个文件 / 130 个用例（SSE 帧序、断点续跑、命令白名单、工具沙箱、**文件工具真实读写**、**SDK 层流式 usage 归一**、**工具执行与消息配对**、观测联动、token 账本、缓存/峰谷计价（含 exclude 式高峰窗口）、会话用量聚合、API 契约）；2026-12-13 复跑 130 passed（10.5s），**分支覆盖率 94%**（`make cov`，pytest-cov 已进 dev 依赖）；剩余未覆盖主要是 SSE 心跳/断连收尾、resume 的少数分支和若干防御性 except；⚠️ 仍未覆盖「流式响应下 `Depends(get_db)` 的生命周期」——TestClient 会缓冲整个 body，测不出中途断开 |
+| 代码质量 | ✅ ruff（lint + format）+ pre-commit；⚠️ 未接 mypy（`plan-common` 里写的 ruff+mypy 只兑现了一半） |
+| CI | ❌ 无 `.github/workflows`（随 P0-4 一起做） |
+| 容器化 | ⚠️ 只有 postgres 的 compose；无应用 Dockerfile、无公网地址 |
+| 文档 | ✅ 分版本 plan + ADR + README；⚠️ 文档量已接近代码量，仍是负债（见「七、文档纪律」） |
+| 安全 | ✅ 路径沙箱（`_safe_path` 解析后校验 `is_relative_to(workspace_root)`，防 `../` 与软链逃逸）+ 敏感文件黑名单（`.env` / `.git/` / `models.yaml` / `.ssh/`）+ `read_file` 2MB 上限 + 写入大小校验 + `run_command` 只读白名单；⚠️ `run_command` 仍是 `shell=True`，白名单的定位是「减少打扰」不是安全边界，无进程级隔离 |
+
+## 二、当前状态（诚实台账）
+
+| 能力 | 状态 | 位置 |
 | --- | --- | --- |
-| v1 ✅（已实现） | 对话基座 | 多轮对话,流式回复,session 连续 |
-| v2 | ReAct + 文件 + 命令 | agent 自主多步完成任务:读文件→改文件→跑命令 |
-| v3 | 文档处理 + 规划 + 前端 | 整理文件夹 / 统计CSV月度总额 / md转HTML |
-| v4 | 检索(RAG) + 上下文工程 + Eval | Eval 基线 → 上下文工程 → RAG 检索 → 并发 |
-| v5 | 桌面应用（Tauri 壳） | 三端收口:CLI / Web / 桌面 app |
-| 后期 | Go 网关 / ERP | 单独规划 |
+| 对话基座：多轮 / 流式 / session 持久化 | ✅ 已实现 | `service/` · `router/sse.py` |
+| ReAct 循环：多步决策 + `max_steps=6` 兜底 + 工具结果回灌 | ✅ 已实现 | `service/chat.py` 的 `_react` / `run_turn` |
+| 工具：5 个文件工具 + `run_command` + `ask_user` | ✅ 7 个 | `tool/file.py` · `tool/command.py` · `tool/ask_user.py` |
+| 流式 tool_calls 分片归并 | ✅ 按 index 归并、流末解析 | `tool/calls.py` |
+| 前端：流式渲染 + 断点回答 UI + resume + 断线恢复 | ✅ 已实现 | 独立仓库 `converge-web` |
+| 回合断点 / confirm / ask_user / resume | ✅ 已实现：pending(JSONB) 落库、断点精确到 call_index、恢复绝不重跑已执行工具、finally 补占位保半截正文 | `service/chat.py` · `router/chat.py` |
+| 命令执行安全：只读白名单自动放行，其余转确认 | ✅ 已实现（`shell=True` + 30s 超时 + 输出 4000 字截断） | `tool/command.py` |
+| token 统计 | ✅ 按次落库：`llm_call` 表一行一次调用（model / step / prompt / **cached** / completion / total / latency）；`GET /api/metrics/usage?days=7` 聚合 today / by_model / by_day / **by_tier**，带缓存命中率；成本按「缓存命中/未命中 × 峰时/闲时」两维计价（价格在 `models.yaml`，账本不存价；闲时支持 include/exclude 两种窗口语义 + 按星期生效，能表达 DeepSeek 那种「工作日白天高峰、其余全闲时」）；未配价格的模型进 `unpriced_models`，不当 0 元 | `store/model.py` · `llm/usage.py` · `common/pricing.py` · `router/metrics.py` |
+| 会话用量状态条 | ✅ 前端输入框下方常驻：轮次 / 步数 / tok/s / 总·入·出 token / 缓存命中率 / 上下文占比环；数据来自 `GET /api/v1/sessions/{id}/usage`（流结束、中断、切会话时拉取，失败静默——旁路展示不打断对话） | `router/session.py` · `service/usage.py` · `converge-web` 的 `UsageBar` |
+| 可观测 | ✅ structlog JSON 日志 + `GET /api/metrics` 进程内聚合（重启归零）+ `GET /api/metrics/usage` 持久账本（重启不丢）；⚠️ 无 trace | `common/obs.py` · `router/metrics.py` |
+| Eval / 指标 | ❌ 无（现有 tests 是单测/集成，不是任务集评测） | — |
+| RAG / 向量库 | ❌ 无（依赖里也没有 pgvector / embedding） | — |
+| 长期 Memory | ❌ 无 | — |
+| MCP | ❌ 无 | — |
+| 部署 / 公网 | ❌ 无 Dockerfile、无 CI、无 demo 地址 | — |
+
+## 三、执行优先级
+
+排序依据不是「工程整洁度」，是两件事：**① 补的是产品能力缺口 ② 每件事都能产出可验证的数字**。
+
+### P0 必做（做完 = 这个项目可以对外交付）
+
+| # | 事项 | 耗时 | 完成标志（可验证） | 为什么现在做 |
+| --- | --- | --- | --- | --- |
+| P0-1 | token **按次落库** + `GET /api/metrics/usage` 成本视图（缓存命中 / 峰谷两套价） | ✅ 2026-12-13（约 2h，含测试） | 真实调用后 `llm_call` 有行，且 mimo 真实回报 `cached_tokens`（2206 prompt 里 1088 命中，命中率 0.49）；端点按模型/按天/按价档聚合；重启后内存计数归零、账本数字不变 | 成本是 Eval、限流、网关三件下游事的公共数据源 |
+| P0-2 | Eval 基线：**20 条**任务集 + runner + 四指标 | 1-2 天 | 改一版 prompt 跑一次，能指出哪个指标退步 | 没有基线，任何「我优化了」都只是感觉 |
+| P0-3 | RAG 全链路：切块 → embedding → pgvector → 召回 → rerank | 1-2 周 | 能回答「召回了几条、重排后排第几、命中没命中」 | 现在只能改文件和跑命令，答不了「我文档里怎么写的」——这是能力缺口 |
+| P0-4 | 容器化 + 上线：Dockerfile + 一条 CI + 公网 HTTPS 地址 | 半天 | 别人打开 URL 能用，push 触发 CI 跑 pytest | 开源项目的底线：clone 能起、push 会跑测试、别人能点开 |
+| P0-5 | README 当产品页：一句话定位 + 架构图 + demo GIF + 30 秒命令 | 2 h | 陌生人照 README 能在 3 分钟内跑起来 | 90% 的开源项目死在 README |
+
+### P1 该做（P0 完成后，或与 P0 并行时插空）
+
+| # | 事项 | 耗时 | 说明 |
+| --- | --- | --- | --- |
+| P1-1 | bad case 表：50 条分类（工具选错 / 参数错 / 循环 / 幻觉 / 上下文丢失）+ 修复前后数字 | 1 天 | 失败模式比成功案例更能说明理解深度 |
+| P1-2 | Prompt 版本化 + 一次 A/B | 半天 | 依赖 P0-2 的 eval 才能做，顺序不能反 |
+| P1-3 | 限流 / 重试 / 超时 / 错误码统一 | 半天 | 后端基本功；Go 网关会复用同一套 |
+| P1-4 | 工具结果进上下文的**预算控制**：`read_file` 分页/首尾截断 + 单回合上下文预算 | 1 天 | 2MB 上限只防内存炸，不防上下文炸——长工具输出是 ReAct 最常见的失败源 |
+| P1-5 | `move_file` / `make_dir`（v3 缩编后的全部内容） | 半天 | 「整理文件夹」是唯一真有 agent 味的 demo，README GIF 用它 |
+| P1-6 | 对外技术复盘 4 篇（标题已定，见「七、文档纪律」第 3 条） | 1-2 天 | 素材现成，写完首发掘金 |
+| P1-7 | MCP server（把自己的数据源暴露成工具） | 半天 | 生态在快速普及，成本极低 |
+| P1-8 | TTFT 采集 + 状态条 tok/s 拆「端到端 / 纯解码」两个口径 | 半天 | 现在是 completion ÷ 累计 latency（含首字等待），只能横向比，不能当解码速度引用 |
+
+### P2 可选（主线完成后再说）
+
+| # | 事项 | 耗时 | 说明 |
+| --- | --- | --- | --- |
+| P2-1 | Go LLM 网关：多供应商路由 / fallback / 限流 / 流式透传 / cost accounting / Prometheus | 2 周 | **AI Infra 方向的敲门砖**；独立仓库，与 Converge 拼成「Python 应用层 + Go 网关层」 |
+| P2-2 | 长期记忆 + 语义缓存（v4.4） | 1 周 | 加分项，非门槛 |
+| P2-3 | 并发工具调用（v4.3） | 2 天 | 可裁剪，对三个验收场景无刚需 |
+
+### 明确不做（写下来是为了不再反复纠结）
+
+| 事项 | 为什么砍 |
+| --- | --- |
+| Milvus 换库 / 向量库迁移 | RAG 从 0 开始，第一步是把 pgvector 用起来；**没有召回数据时「换库」没有意义**（原计划里的「换一次向量库比延迟」要等有基线才成立） |
+| v3 文档工具集：Word / Excel / md_to_html | 任何会 pandas 的人都能写；只在有真实用户要求时再加 |
+| v5 Tauri 桌面壳 | 要学 Rust，且对产品形态没有实质改变；真想要桌面感，一天能糊个壳，不进主线 |
+| K8s 深水区 / 灰度发布 | 单实例项目讲不清灰度，硬凹反而露怯；只需「能部署能排障」 |
+| 多 Agent 编排 | 先把单 Agent 的失败模式治明白 |
+
+## 四、里程碑（M1-M5）
+
+| 里程碑 | 事项 | 验收 |
+| --- | --- | --- |
+| M1 | P0-1 token 落库 + 成本视图 | ✅ `llm_call` + `/api/metrics/usage` 能算出每回合 token 与成本 |
+| M2 | P0-2 Eval 20 条 | 指标表跑出第一版 |
+| M3 | P0-3 RAG（语料用 ERP 产品手册 / 财务口径文档，不用维基百科） | 召回率 + 延迟两个数字 |
+| M4 | P0-4 Dockerfile + 部署 + CI | 公网 URL 可访问 |
+| M5 | P0-5 README + demo GIF | 陌生人在 3 分钟内跑起来 |
+
+## 五、版本路线（调整后）
+
+| 版本 | 原范围 | 调整后 | 说明 |
+| --- | --- | --- | --- |
+| v1 | 对话基座 | ✅ 已完成 | 见 [plan-v1.md](plan-v1.md) |
+| v2 | ReAct + 文件 + 命令 | ✅ 已完成：ReAct 循环 + 7 个工具 + 断点续跑（confirm/ask_user/resume）+ 只读白名单 + 沙箱 | 见 [plan-v2.md](plan-v2.md) |
+| v3 | 文档工具 + 规划 + 前端 | **缩编 70%**：只留 `move_file`/`make_dir`（P1-5）；前端已提前实现 | 见 [plan-v3.md](plan-v3.md) |
+| v4 | RAG + 上下文工程 + Eval | **整体提前**：v4.0 Eval → P0-2，v4.2 RAG → P0-3，v4.1 上下文工程并入 P1-4 | 见 [plan-v4.md](plan-v4.md) |
+| v5 | Tauri 桌面壳 | **暂缓**，不进主线 | 见 [plan-v5.md](plan-v5.md) |
+| P2-1 | Go LLM 网关 | 独立小项目，不与本项目同仓 | 见「三、P2」 |
+
+## 六、对外产出
+
+项目本身的对外交付物（除代码外）：
+
+1. 公网 demo 地址 + 30 秒 GIF（M5 之后挂 README 顶部）
+2. 指标表：任务成功率、平均 token 成本、P95 延迟、RAG 召回率（M2 / M3 产出，README 直接引用）
+3. 4 篇技术复盘（标题见「七、文档纪律」第 3 条；公网地址与监控截图在 P0-4 后补齐）
+
+## 七、文档纪律（本文件生效后）
+
+1. **不再新增规划类文档。** 本文件是唯一总览；新内容要么成为某版 `plan-v*.md` 的实现记录，要么成为对外文章。
+2. **先做后写。** 实现记录只在功能落地后写（原方案 → 后果 → 原因 → 现方案），不提前写规划。
+3. **文档量 ≈ 代码量 = 负债。** 现有的踩坑与方案变更记录，改写成 3 篇对外技术复盘（比再写一份 plan 收益高 10 倍）：
+   - 《FastAPI 流式响应里，`asyncio.wait_for` 会杀掉你的上游生成器》——`router/chat.py` 心跳注释
+   - 《把 Agent 的断点存进数据库：一次「绝不重跑已执行工具」的设计》——`service/chat.py` 的 pending + `call_index`
+   - 《OpenAI 流式 `tool_calls` 分片拼接：完整规则和一个真实断帧复现》——`tool/calls.py`
+   - 《从内存计数到 Prometheus：给 Agent 后端搭一块能看的仪表盘》——`common/obs.py` + `/metrics`（P0-4 之后）
+4. **新文档必须替代旧文档，而不是叠加。** 拆文件之前先问：这份内容会不会在三个月后还在被读？
 
 ## 文档索引
 
 | 文档 | 内容 | 状态 |
 | --- | --- | --- |
 | [plan-v1.md](plan-v1.md) | 第一版：对话基座 | ✅ 已实现（含实现记录） |
-| [plan-v2.md](plan-v2.md) | 第二版：ReAct + 文件 + 命令 | 规划 |
-| [plan-v3.md](plan-v3.md) | 第三版：文档处理 + 规划 + 前端 | 规划（前端基础版已提前实现） |
-| [plan-v4.md](plan-v4.md) | 第四版：RAG + 上下文工程 + Eval | 规划 |
-| [plan-v5.md](plan-v5.md) | 第五版：桌面应用（三端收口） | 规划 |
+| [plan-v2.md](plan-v2.md) | 第二版：ReAct + 文件 + 命令 | ✅ 已实现（含 7 条 ADR 实现记录） |
+| [plan-v3.md](plan-v3.md) | 第三版：文档处理 + 规划 + 前端 | 📉 已缩编（只留 move_file / make_dir） |
+| [plan-v4.md](plan-v4.md) | 第四版：RAG + 上下文工程 + Eval | ⬆️ 已提前（v4.0 / v4.2 → P0） |
+| [plan-v5.md](plan-v5.md) | 第五版：桌面应用（三端收口） | ⏸️ 暂缓 |
 | [plan-common.md](plan-common.md) | 可观测性 / 工程质量 / API 响应 / 边界决策 / 优化计划 | 全程遵循 |
 
-> 说明：本文档拆分自原 1077 行单一 plan.md，章节编号保持原样（如 "[见 2.5](plan-v2.md)" 指向第二版的 2.5 节），跨文件引用已改为链接。
+> 本文档拆分自原 1077 行单一 plan.md，章节编号保持原样（如「[见 2.5](plan-v2.md)」指向第二版的 2.5 节），跨文件引用已改为链接。

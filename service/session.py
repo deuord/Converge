@@ -6,6 +6,8 @@ from sqlalchemy.orm import Session as DbSession
 
 from common.pagination import PageQuery, parse_sort
 from common.response import CODE_NOT_FOUND, AppError
+from config.setting import get_setting
+from service.usage import build_usage
 from store.model import Message, SessionRow
 from store.session_store import SessionStore
 
@@ -39,6 +41,35 @@ class SessionService:
             q.sort, _SESSION_SORT, default=("updated_at", "desc"), tiebreaker=SessionRow.id
         )
         return self.store.list(q)
+
+    def usage(self, session_id: str) -> dict:
+        """会话累计用量(状态条数据源);会话不存在/已删 → 404
+
+        上下文窗口从 models.yaml 按**最近一次调用用的模型**取:中途换模型时,
+        占比该按实际在跑的那个窗口算,不是按当前下拉框
+        """
+        if self.store.get(session_id) is None:
+            raise AppError(CODE_NOT_FOUND, f"session 不存在或已删除: {session_id}")
+        raw = self.store.usage(session_id)
+        window: int | None = None
+        if raw["last_model"]:
+            try:
+                window = get_setting().get_model(raw["last_model"]).context_window
+            except ValueError:  # 账本里的历史别名已从 models.yaml 移除,不知道就不显示
+                window = None
+        return build_usage(
+            session_id,
+            turns=raw["turns"],
+            steps=raw["steps"],
+            prompt_tokens=raw["prompt_tokens"],
+            cached_tokens=raw["cached_tokens"],
+            completion_tokens=raw["completion_tokens"],
+            total_tokens=raw["total_tokens"],
+            latency_ms_sum=raw["latency_ms_sum"],
+            latency_count=raw["latency_count"],
+            last_prompt_tokens=raw["last_prompt_tokens"],
+            context_window=window,
+        )
 
     def list_messages(self,session_id:str,q:PageQuery)->tuple[builtins.list[Message], int]:
         """会话历史(分页):缺省 seq 升序(时间正序);seq 会话内唯一,不需要 tiebreaker"""
