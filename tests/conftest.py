@@ -16,12 +16,18 @@ os.environ["DATABASE_URL"] = TEST_DATABASE_URL
 
 
 def require_db():
-    """连不上库就整条跳过(纯单元测试不依赖 DB,本地没起 PG 也能跑)"""
+    """连不上库:本地跳过(纯单元测试不依赖 DB),CI 里必须失败。
+
+    REQUIRE_DB=1 时不允许 skip —— 否则 CI 一旦忘了起 PG,整个集成测试被跳过,
+    工作流显示「全绿」而实际一个数据库用例都没跑(假绿)。
+    """
     from store.db import ping
 
     try:
         ping()
-    except Exception:  # noqa: BLE001 — 连接失败/驱动错都按"库不可用"跳过
+    except Exception as exc:  # noqa: BLE001 — 连接失败/驱动错都按"库不可用"处理
+        if os.environ.get("REQUIRE_DB") == "1":
+            pytest.fail(f"PostgreSQL 连不上且 REQUIRE_DB=1,不允许跳过: {exc}")
         pytest.skip("PostgreSQL 连不上:先 `docker compose up -d`,或设 TEST_DATABASE_URL")
 
 
