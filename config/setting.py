@@ -111,7 +111,14 @@ class Setting(BaseSettings):
     log_level: str = "INFO"  # DEBUG / INFO / WARNING / ERROR
     # env 里的值(如 AGENT_MAX_STEPS)可覆写字段;extra="ignore" 忽略无关环境变量
     model_config = SettingsConfigDict(extra="ignore")
-    agent_max_steps: int = 6
+    # 单回合的步数安全阀(不是性能参数):每步 = 一次 LLM 决策 + 一批工具调用。
+    # 6 太小——模型读错路径、试错几次就撞顶,正常任务也被判死(DSH 的循环根本不设
+    # 步数上限,靠「模型不再请求工具」终止)。真正的死循环防护见 agent_repeat_limit,
+    # 这个上限只兜「模型永远不收敛」的病态情况,正常任务不该碰到它。
+    agent_max_steps: int = 25
+    # 连续同名同参重复调用达到这个次数就判为空转,提前收尾。
+    # 读文件试错不在其中(参数不同),只有反复读同一文件同一段才会被拦。
+    agent_repeat_limit: int = 3
     # 工具沙箱根:每个会话在它下面有独立子目录 workspaces/<session_id>/。
     # 默认不指向仓库根(以前默认 PROJECT_ROOT,agent 干活直接写进 Converge 源码,
     # 仓库根冒出过 w.py/weather.json);要放到别处用 WORKSPACE_ROOT 覆写

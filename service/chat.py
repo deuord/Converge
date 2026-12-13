@@ -62,6 +62,16 @@ def _to_api_tool_calls(tool_calls: list[dict]) -> list[dict]:
     ]
 
 
+def _call_signature(call: dict) -> str:
+    """一次工具调用的指纹:工具名 + 规范化后的参数。
+
+    用来判断「这一步和刚才几步是不是在做同一件事」——参数里键序不同但内容相同
+    也算同一件事,所以 sort_keys;时间戳之类不能 json 化的值退化成 str。
+    """
+    args = json.dumps(call.get("arguments"), sort_keys=True, ensure_ascii=False, default=str)
+    return f"{call.get('name')}|{args}"
+
+
 def _session_title(text: str) -> str:
     """列表标题 = 第一条用户消息的截断(业界默认做法,ChatGPT 同款);
     取首行去空白,30 字符封顶(列宽 64,中文不会截半——Python 按字符切)"""
@@ -158,6 +168,8 @@ async def _react(
     mode = _session_mode(store, session.session_id)
     system_suffix = _permission_hint(mode, session.session_id)
     max_steps = get_setting().agent_max_steps
+    repeat_limit = get_setting().agent_repeat_limit
+    recent_sigs: list[str] = []  # 本回合已执行工具的指纹,用来识别空转
     started = now_monotonic()  # v2.4 观测:回合耗时
     tool_calls_ok = 0
     tool_calls_fail = 0
@@ -401,6 +413,25 @@ async def _react(
                 )
                 i += 1
 
+                # ---- 死循环防护:同名同参连着跑够 repeat_limit 次 = 在空转 ----
+                # 这不是「步数太多」,是「每一步都一模一样」:模型拿同样的结果反复决策,
+                # 再跑 20 步也只会得到同样的失败。读文件试错不会命中(参数不同),
+                # 只有反复读同一段/反复跑同一条命令才会。
+                recent_sigs.append(_call_signature(c))
+                tail = recent_sigs[-repeat_limit:]
+                if len(tail) >= repeat_limit and len(set(tail)) == 1:
+                    log_event(
+                        "tool_loop_detected",
+                        session_id=session.session_id,
+                        tool=c["name"],
+                        repeat=repeat_limit,
+                    )
+                    turn_status = "loop_detected"
+                    break
+
+            if turn_status == "loop_detected":
+                break  # 跳出 step 循环;本批剩余 call 由 finally 补占位,不重跑
+
             # 本步跑完 → 下一轮重新决策
             calls_list = None
             i = 0
@@ -495,10 +526,25 @@ async def _react(
             code=CODE_AGENT_INCOMPLETE,
             message="回复被 max_tokens 截断,内容可能不完整,请换个说法或加大模型的 max_tokens 再试",
         )
-    elif turn_status == "max_steps":
+    elif turn_status == "loop_detected":
+        # 语义与 max_steps 不同:这条是「我停了,因为看不出进展」,
+        # 该由人接手,而不是让用户换说法重跑同样的事。
         yield ErrorEvent(
             code=CODE_AGENT_INCOMPLETE,
-            message=f"已达到最大对话步数({max_steps}步),任务未完成,请换个说法再试",
+            message=(
+                f"检测到连续 {repeat_limit} 次重复调用同一个工具(同样的参数),"
+                "已停下避免空转。可以直接告诉我下一步做什么,或换个问法"
+            ),
+        )
+    elif turn_status == "max_steps":
+        # 每回合都从库里重建上下文,所以「继续」就是接着做,已完成的步骤不会重跑。
+        # 提示语必须说清楚这一点,否则用户以为输了、从头再来一遍。
+        yield ErrorEvent(
+            code=CODE_AGENT_INCOMPLETE,
+            message=(
+                f"本回合已跑满 {max_steps} 步还没收尾。回复「继续」我就接着做,"
+                "已完成的步骤不会重跑"
+            ),
         )
 
 
