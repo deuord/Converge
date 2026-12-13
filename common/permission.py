@@ -57,6 +57,9 @@ _READONLY_CMDS = frozenset({
     "ls", "pwd", "cat", "head", "tail", "grep", "rg", "find", "wc", "stat", "file",
     "which", "whereis", "echo", "date", "whoami", "hostname", "tree", "du", "df",
     "ps", "uptime", "uname",
+    # Windows 下的等价只读命令:模型在 cmd 里天然会写 type / dir / findstr,
+    # 不认它们就会把「读一个文件」变成一次无谓的确认弹窗(2026-12-13 评测 t10 实测)
+    "type", "dir", "findstr", "where", "ver",
 })
 # git 只放只读子命令(push/commit/checkout/reset 等写操作不在内)
 _READONLY_GIT_SUBCMDS = frozenset({"status", "log", "diff", "show", "blame", "ls-files"})
@@ -82,6 +85,22 @@ _HIGH_RISK_TOKENS = frozenset({
 _HIGH_RISK_SUBSTRINGS = ("git push", "git reset", "git checkout", "git clean", "git rebase")
 
 
+def _program_name(token: str) -> str:
+    """取程序名:绝对路径只看 basename 并去掉 .exe("C:/.../ls.exe" → "ls")
+
+    为什么只归一绝对路径:相对路径("./ls"、"ls.exe")可以指向工作区里现造的文件,
+    归一成 "ls" 会把「模型自己写的可执行文件」当成系统命令放行。
+    """
+    norm = token.replace("\\", "/")
+    absolute = norm.startswith("/") or (len(norm) > 2 and norm[1] == ":")
+    if not absolute:
+        return norm.lower()
+    name = norm.rsplit("/", 1)[-1]
+    if name.lower().endswith(".exe"):
+        name = name[: -len(".exe")]
+    return name.lower()
+
+
 def is_auto_approved(cmd: str) -> bool:
     """判断命令是否属于可免确认的"单条简单只读命令";拿不准一律返回 False(要确认)
 
@@ -90,12 +109,14 @@ def is_auto_approved(cmd: str) -> bool:
     if not cmd or any(ch in cmd for ch in _FORBIDDEN_CHARS):
         return False
     try:
-        tokens = shlex.split(cmd)  # 引号未闭合会抛 ValueError → 拿不准,要确认
+        # 先把反斜杠统一成 /:shlex 的 posix 模式把 \ 当转义符,C:\Windows\x.exe 会被
+        # 吃成 C:Windowsx.exe,白名单就永远认不出 Windows 的绝对路径
+        tokens = shlex.split(cmd.replace("\\", "/"))  # 引号未闭合会抛 ValueError → 拿不准,要确认
     except ValueError:
         return False
     if not tokens:
         return False
-    prog = tokens[0]
+    prog = _program_name(tokens[0])
     if prog == "git":
         return len(tokens) >= 2 and tokens[1] in _READONLY_GIT_SUBCMDS
     if prog not in _READONLY_CMDS:

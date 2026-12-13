@@ -37,5 +37,8 @@ pytest-of-*/
 .coverage.*
 htmlcov/
 
+# 评测产物:每次跑都生成,不进仓库(任务集 tasks.jsonl 与 fixtures/ 才进)
+evals/results/
+
 # macOS
 .DS_Store

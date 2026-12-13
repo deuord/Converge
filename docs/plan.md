@@ -14,7 +14,7 @@
 
 | 项 | 状态 |
 | --- | --- |
-| 测试 | ✅ pytest 22 个文件 / 173 个用例（SSE 帧序、断点续跑、命令白名单、工具沙箱、**文件工具真实读写**、**SDK 层流式 usage 归一**、**工具执行与消息配对**、观测联动、token 账本、缓存/峰谷计价（含 exclude 式高峰窗口）、会话用量聚合、**四档权限矩阵**、**会话工作区隔离**、**终止条件（无步数上限 / 空转 / 连续失败 / 上下文预算）**、API 契约）；2026-12-13 复跑 173 passed（11.6s），**行覆盖率 94%**（`make cov`，pytest-cov 已进 dev 依赖）；剩余未覆盖主要是 SSE 心跳/断连收尾、resume 的少数分支和若干防御性 except；⚠️ 仍未覆盖「流式响应下 `Depends(get_db)` 的生命周期」——TestClient 会缓冲整个 body，测不出中途断开 |
+| 测试 | ✅ pytest 23 个文件 / 186 个用例（SSE 帧序、断点续跑、命令白名单、工具沙箱、**文件工具真实读写**、**SDK 层流式 usage 归一**、**工具执行与消息配对**、观测联动、token 账本、缓存/峰谷计价（含 exclude 式高峰窗口）、会话用量聚合、**四档权限矩阵**、**会话工作区隔离**、**终止条件（无步数上限 / 空转 / 连续失败 / 上下文预算）**、**评测 runner（假事件流，不烧 token）**、API 契约）；2026-12-13 复跑 186 passed（5.11s），**行覆盖率 94%**（`make cov`，pytest-cov 已进 dev 依赖）；剩余未覆盖主要是 SSE 心跳/断连收尾、resume 的少数分支和若干防御性 except；⚠️ 仍未覆盖「流式响应下 `Depends(get_db)` 的生命周期」——TestClient 会缓冲整个 body，测不出中途断开 |
 | 代码质量 | ✅ ruff（lint + format）+ pre-commit；⚠️ 未接 mypy（`plan-common` 里写的 ruff+mypy 只兑现了一半） |
 | CI | ❌ 无 `.github/workflows`（随 P0-4 一起做） |
 | 容器化 | ⚠️ 只有 postgres 的 compose；无应用 Dockerfile、无公网地址 |
@@ -37,7 +37,7 @@
 | token 统计 | ✅ 按次落库：`llm_call` 表一行一次调用（model / step / prompt / **cached** / completion / total / latency）；`GET /api/metrics/usage?days=7` 聚合 today / by_model / by_day / **by_tier**，带缓存命中率；成本按「缓存命中/未命中 × 峰时/闲时」两维计价（价格在 `models.yaml`，账本不存价；闲时支持 include/exclude 两种窗口语义 + 按星期生效，能表达 DeepSeek 那种「工作日白天高峰、其余全闲时」）；未配价格的模型进 `unpriced_models`，不当 0 元 | `store/model.py` · `llm/usage.py` · `common/pricing.py` · `router/metrics.py` |
 | 会话用量状态条 | ✅ 前端输入框下方常驻：轮次 / 步数 / tok/s / 总·入·出 token / 缓存命中率 / 上下文占比环；数据来自 `GET /api/v1/sessions/{id}/usage`（流结束、中断、切会话时拉取，失败静默——旁路展示不打断对话） | `router/session.py` · `service/usage.py` · `converge-web` 的 `UsageBar` |
 | 可观测 | ✅ structlog JSON 日志 + `GET /api/metrics` 进程内聚合（重启归零）+ `GET /api/metrics/usage` 持久账本（重启不丢）；⚠️ 无 trace | `common/obs.py` · `router/metrics.py` |
-| Eval / 指标 | ❌ 无（现有 tests 是单测/集成，不是任务集评测） | — |
+| Eval / 指标 | ✅ 20 条任务集 + 非交互 runner + 四指标：`evals/tasks.jsonl`（read 4 / edit 4 / command 4 / clarify 4 / boundary 4，断言全是确定性判定：answer_contains、file_contains、tool_sequence、tool_result_contains、resumed、no_error，不拿 LLM 当裁判）；`evals/runner.py` 直接驱动 `run_turn`（不走 HTTP），confirm / ask_user 用脚本预置答案，默认**拒绝**（不替用户批准命令），实测指标从 `llm_call` 账本取；`make eval` 一条命令重跑（会真调模型，约 0.02 元/轮，不挂 CI）；基线（`20261213-182557`，mimo-v2.6-flash，temperature=0）：**20/20 = 100%**，平均 2.7 步 / 最多 4 步，墙钟 P50 5.3s / P95 18.3s，prompt 70,708 tok / 缓存命中 89.2%，成本合计 0.0181 元 | `evals/` · `tests/test_eval_runner.py` |
 | RAG / 向量库 | ❌ 无（依赖里也没有 pgvector / embedding） | — |
 | 长期 Memory | ❌ 无 | — |
 | MCP | ❌ 无 | — |
@@ -52,7 +52,7 @@
 | # | 事项 | 耗时 | 完成标志（可验证） | 为什么现在做 |
 | --- | --- | --- | --- | --- |
 | P0-1 | token **按次落库** + `GET /api/metrics/usage` 成本视图（缓存命中 / 峰谷两套价） | ✅ 2026-12-13（约 2h，含测试） | 真实调用后 `llm_call` 有行，且 mimo 真实回报 `cached_tokens`（2206 prompt 里 1088 命中，命中率 0.49）；端点按模型/按天/按价档聚合；重启后内存计数归零、账本数字不变 | 成本是 Eval、限流、网关三件下游事的公共数据源 |
-| P0-2 | Eval 基线：**20 条**任务集 + runner + 四指标 | 1-2 天 | 改一版 prompt 跑一次，能指出哪个指标退步 | 没有基线，任何「我优化了」都只是感觉 |
+| P0-2 | Eval 基线：**20 条**任务集 + runner + 四指标 | ✅ 2026-12-13（约 1 天，含两轮调任务） | 基线 `20261213-182557` 20/20、2.7 步、P95 18.3s、0.0181 元；三次全量跑分别 19/20、19/20、20/20，前两次各抓出一个真问题（只读白名单认不出 Windows 路径 → 见 plan-v2 #14；t12 夹具与 prompt 自相矛盾 → 夹具补 `build/`）。改 prompt / 换模型跑一次即可对比四个指标 | 没有基线，任何「我优化了」都只是感觉 |
 | P0-3 | RAG 全链路：切块 → embedding → pgvector → 召回 → rerank | 1-2 周 | 能回答「召回了几条、重排后排第几、命中没命中」 | 现在只能改文件和跑命令，答不了「我文档里怎么写的」——这是能力缺口 |
 | P0-4 | 容器化 + 上线：Dockerfile + 一条 CI + 公网 HTTPS 地址 | 半天 | 别人打开 URL 能用，push 触发 CI 跑 pytest | 开源项目的底线：clone 能起、push 会跑测试、别人能点开 |
 | P0-5 | README 当产品页：一句话定位 + 架构图 + demo GIF + 30 秒命令 | 2 h | 陌生人照 README 能在 3 分钟内跑起来 | 90% 的开源项目死在 README |
@@ -93,7 +93,7 @@
 | 里程碑 | 事项 | 验收 |
 | --- | --- | --- |
 | M1 | P0-1 token 落库 + 成本视图 | ✅ `llm_call` + `/api/metrics/usage` 能算出每回合 token 与成本 |
-| M2 | P0-2 Eval 20 条 | 指标表跑出第一版 |
+| M2 | P0-2 Eval 20 条 | ✅ 指标表第一版：100% / 2.7 步 / P50 5.3s / 0.0181 元（run `20261213-182557`） |
 | M3 | P0-3 RAG（语料用 ERP 产品手册 / 财务口径文档，不用维基百科） | 召回率 + 延迟两个数字 |
 | M4 | P0-4 Dockerfile + 部署 + CI | 公网 URL 可访问 |
 | M5 | P0-5 README + demo GIF | 陌生人在 3 分钟内跑起来 |
@@ -105,7 +105,7 @@
 | v1 | 对话基座 | ✅ 已完成 | 见 [plan-v1.md](plan-v1.md) |
 | v2 | ReAct + 文件 + 命令 | ✅ 已完成：ReAct 循环 + 7 个工具 + 断点续跑（confirm/ask_user/resume）+ 只读白名单 + 沙箱 | 见 [plan-v2.md](plan-v2.md) |
 | v3 | 文档工具 + 规划 + 前端 | **缩编 70%**：只留 `move_file`/`make_dir`（P1-5）；前端已提前实现 | 见 [plan-v3.md](plan-v3.md) |
-| v4 | RAG + 上下文工程 + Eval | **整体提前**：v4.0 Eval → P0-2，v4.2 RAG → P0-3，v4.1 上下文工程并入 P1-4 | 见 [plan-v4.md](plan-v4.md) |
+| v4 | RAG + 上下文工程 + Eval | **整体提前**：v4.0 Eval → P0-2（✅ 已落地），v4.2 RAG → P0-3，v4.1 上下文工程并入 P1-4 | 见 [plan-v4.md](plan-v4.md) |
 | v5 | Tauri 桌面壳 | **暂缓**，不进主线 | 见 [plan-v5.md](plan-v5.md) |
 | P2-1 | Go LLM 网关 | 独立小项目，不与本项目同仓 | 见「三、P2」 |
 
@@ -142,9 +142,9 @@
 | 文档 | 只回答什么 | 实现记录 | 状态 |
 | --- | --- | --- | --- |
 | [plan-v1.md](plan-v1.md) | 对话基座怎么搭起来的 | **13 条**（#01–#13）：审计字段七件套、`Identity(always=True)`、SSE 首帧带 session_id、传输无关 runner、client 按 event loop 复用（含 WS→SSE 选型复盘）、空闲心跳 | ✅ 已实现，只增不改 |
-| [plan-v2.md](plan-v2.md) | ReAct 与工具怎么落地的 | **13 条**（#1–#13）：工具失败回灌、`max_steps` 显式终态帧、异常 rollback 兜底、中间 assistant 正文不落库、`finish_reason` 截断被当正常完成、同步 IO 卡事件循环、断点存库分段续跑、`ask_user` 去超时、观测埋点 + `/metrics`、修正 #9 的 usage 漏账、**四档权限 + 会话工作区**、**步数上限放宽 + 空转检测**、**干脆去掉步数上限：终止条件换成进展/资源** | ✅ 已实现，只增不改 |
+| [plan-v2.md](plan-v2.md) | ReAct 与工具怎么落地的 | **14 条**（#1–#14）：工具失败回灌、`max_steps` 显式终态帧、异常 rollback 兜底、中间 assistant 正文不落库、`finish_reason` 截断被当正常完成、同步 IO 卡事件循环、断点存库分段续跑、`ask_user` 去超时、观测埋点 + `/metrics`、修正 #9 的 usage 漏账、**四档权限 + 会话工作区**、**步数上限放宽 + 空转检测**、**干脆去掉步数上限：终止条件换成进展/资源**、**只读白名单的 Windows 归一（评测查出）** | ✅ 已实现，只增不改 |
 | [plan-v3.md](plan-v3.md) | 文档工具为什么缩编 | 0（未开始） | ⏸ 缩编 −70%，只剩 `move_file`/`make_dir`（P1-5） |
-| [plan-v4.md](plan-v4.md) | Eval 与 RAG 怎么拆进 P0 | 0（未开始） | ⬆ 已并入 P0-2 / P0-3 / P1-4 |
+| [plan-v4.md](plan-v4.md) | Eval 与 RAG 怎么拆进 P0 | **1 条**（#1）：v4.0 Eval 基线的实现记录，含两处与原始规划的有意偏离 | ⬆ v4.0 已落地（= P0-2），v4.2 → P0-3，v4.1 → P1-4 |
 | [plan-v5.md](plan-v5.md) | 桌面壳为什么暂缓 | 0（未开始） | ⏸ 暂缓，不进主线 |
 | [plan-common.md](plan-common.md) | 可观测性 / 工程质量 / API 信封 / 边界决策 | — | 全程遵循 |
 

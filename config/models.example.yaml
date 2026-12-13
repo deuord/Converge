@@ -6,6 +6,8 @@
 #   base_url:    OpenAI 兼容服务地址(火山引擎/DeepSeek/通义等各家的 v1 地址)
 #   model:       发给上游的真实模型名
 #   max_tokens:  可省略,省略用上游默认;reasoning 模型注意它限制思考预算
+#   temperature: 可省略,省略 = 不传给上游(用供应商默认)。跑评测(evals/)时建议 0,
+#                同一任务重复跑才有可比性;日常聊天别设,回答会更生动
 #   context_window: 上下文窗口(token),输入框状态条「上下文占比」的分母;
 #                省略 = 不知道窗口,状态条只显示 token 数、不显示百分比(别猜)
 #   input_price: 元 / 百万 prompt token(缓存**未命中**部分;成本核算见 common/pricing.py)
@@ -62,3 +64,4 @@ models:
 
     # max_tokens 可选:配了才会触发 runner 的截断检测(finish_reason == "length"),
     # 不配用上游默认。防单次回复跑飞的场景配上,例如 4096
+    # temperature 可选:评测想复现就配 0;不配 = 不传,用供应商默认

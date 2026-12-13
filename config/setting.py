@@ -92,6 +92,10 @@ class ModelConfig(BaseModel):
     # 上下文窗口大小(token):状态条的"上下文占比" = 上一轮请求的 prompt ÷ 它。
     # None = 不知道(不显示百分比)——别猜,猜错比不显示更糟
     context_window: int | None = None
+    # 采样温度:None = 不传(用上游默认)。评测(v4.0)要的是「同一条任务跑两次
+    # 结论一致」,所以 runner 会显式传 0;日常聊天留 None 就好——温度 0 会让
+    # 同一句话每次都回得一模一样,长对话里显得僵硬
+    temperature: float | None = None
     # 计价:元 / 百万 token(供应商报价的单位)。写进 yaml 而不是代码里,
     # 调价只改配置;留 0 = 未配置,成本视图会把该模型标成 unpriced 而不是假装免费
     input_price: float = 0.0

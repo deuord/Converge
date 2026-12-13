@@ -129,6 +129,12 @@ async def chat_stream(messages, model=None, tools=None, on_usage=None, system_su
             system_content += "\n\n" + system_suffix.strip()
         messages = [{"role": "system", "content": system_content}, *messages]
 
+    # temperature 只在 yaml 里显式配了才发:None 不能塞进请求体(有的兼容供应商
+    # 把 null 当非法字段直接 400),而"不传=用上游默认"本身就是一个要保留的语义
+    extra: dict = {}
+    if mcfg.temperature is not None:
+        extra["temperature"] = mcfg.temperature
+
     # 流式 create 要 await,返回 AsyncStream;异常时 stream 未赋值
     try:
         stream = await client.chat.completions.create(
@@ -140,6 +146,7 @@ async def chat_stream(messages, model=None, tools=None, on_usage=None, system_su
             # max_tokens 只在 models.yaml 配了才发:None 传过去上游会报错。
             # 不配就用上游默认(此时 finish_reason 基本不会是 length,截断检测不触发)
             max_tokens=mcfg.max_tokens,
+            **extra,
         )
     except Exception as e:
         # 上游网络/限流/5xx:原始异常文本可能带 api_key/请求体,只进日志不外泄

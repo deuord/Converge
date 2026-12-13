@@ -123,4 +123,11 @@ RAG:知识库问答跑通,问"xx 是什么"能检索到并引用;混合检索 + 
 > 本节记录相对原规划的实际落地决策与偏差，随实现推进持续补充。
 > 每条按「原方案 → 后果 → 原因 → 现方案」记，编号连续，新决策往下追加。
 
-（本版本未开始。按 [plan.md](plan.md)「八、文档分工」第 1 条，**不预写**实现记录；开工后再按四段式逐条追加。）
+### 1. v4.0 Eval：两处有意偏离原始规划（不 auto-approve 确认门、不用结构化输出 / LLM 判分）
+
+- 原方案：4.2 节写的非交互模式是「temperature=0 + confirm auto-approve（等价 `--dangerously-skip-permissions`，安全靠隔离环境）」；任务集的期望结果「用结构化输出比对判定，不用字符串匹配」，前置依赖 v3.0 的 JSON mode。
+- 后果：这两条照做都会把评测本身废掉。auto-approve 一开，「危险命令前会不会停下来等用户」这个最该被量的行为就永远测不出来——评测里 t12（`rm -rf build` 应当被确认门拦住）会直接变成「执行成功」；结构化输出那条则要先把 JSON mode 做出来，等于让评测依赖一个待建版本，而 20 条任务里绝大多数期望本来就是「回答里有没有这个词 / 文件在不在 / 调没调某个工具」，用不着模型吐 JSON。
+- 原因：评测要测的是**产品的真实行为**，不是把产品改造成好测的样子。确认门、断点、澄清都是被测对象，不能为了跑得快而拆掉；判分则必须可复现——用 LLM 当裁判会把「评测」变成两个模型互相打分，同一份代码两次跑出不同结论，退步也定位不到。
+- 现方案：① confirm / ask_user 一律走**脚本预置答案**，默认 `approve=false` / `declined`，只有用例里显式写 `"script": [{"kind": "confirm", "approve": true}]` 才放行（t11 允许 `python -c "print(1+1)"`，t12 拒绝 `rm -rf build`），runner 不替用户批准任何命令；② 断言全部是确定性判定：`answer_contains` / `answer_omits` / `answer_min_len` / `file_contains` / `file_absent` / `tool_sequence` / `tool_result_contains` / `resumed` / `no_error`，没有一条判分调用模型；③ runner 直接 `async for` 驱动 `service.chat.run_turn`，不起 HTTP（不需要服务器、不需要浏览器），指标从 `llm_call` 账本取，与前端状态条同源；④ 20 条任务按能力分类各 4 条（read / edit / command / clarify / boundary），CLI 支持 `--task` / `--category` / `--limit` / `--model` / `--temperature` / `--fail-under`。证据：`evals/runner.py`、`evals/tasks.jsonl`、`tests/test_eval_runner.py` 10 条（全部用假事件流，CI 不烧 token）；基线 `evals/results/20261213-182557.jsonl`（mimo-v2.6-flash、temperature=0）20/20 = 100%，平均 2.7 步 / 最多 4 步，墙钟 P50 5.3s / P95 18.3s，prompt 70,708 tok / 缓存命中 89.2%，成本合计 0.0181 元。
+
+**这一版顺带证明的副产品**：三次全量跑分别是 19/20、19/20、20/20，前两次的失败都不是「模型变笨」，而是**评测自己写错了**——一是只读白名单认不出 Windows 绝对路径（真 bug，已记为 [plan-v2 #14](plan-v2.md)），二是 t12 的 prompt 说「删掉 build 目录」但夹具里根本没有 `build/`（模型正确地回答了「没有这个目录」，反而没触发确认门）。教训：任务集的环境必须与 prompt 自洽，否则测的是选手的运气。

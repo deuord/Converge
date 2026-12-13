@@ -1,4 +1,4 @@
-.PHONY: help upgrade rev down down-to current history sql test cov
+.PHONY: help upgrade rev down down-to current history sql test cov eval
 
 # 真正的实现在 migrate.py（跨平台），这里只做兼容壳，
 # 让 mac/Linux 用户和 README 里的 make <target> 习惯继续可用。
@@ -17,6 +17,7 @@ help:
 	@echo "make sql              # 预览将执行的SQL(不落库)"
 	@echo "make test             # 跑测试"
 	@echo "make cov              # 跑测试 + 覆盖率"
+	@echo "make eval             # 跑 Eval 任务集(20 条,会真调模型)"
 
 upgrade:
 	uv run python migrate.py upgrade
@@ -41,6 +42,10 @@ test:
 
 cov:
 	uv run pytest -q --cov --cov-report=term-missing
+
+# 会真调模型、真花钱(约 0.02 元/轮),所以不挂进 CI
+eval:
+	uv run python -m evals.runner --temperature 0
 
 down-to:
 ifeq ($(v),)

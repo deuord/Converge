@@ -79,3 +79,23 @@ def test_run_command_full_mode_allows_outside_cwd(sid, tmp_path):
     outside = tmp_path.parent
     out = run_command("echo hi", sid, cwd=str(outside), permission="full")
     assert out.startswith("exit=0")
+
+def test_absolute_program_paths_are_normalized():
+    """模型常把程序写成绝对路径(Windows 下尤其),归一程序名后仍要认白名单"""
+    assert is_auto_approved('"C:/Program Files/Git/usr/bin/ls.exe"') is True
+    assert is_auto_approved("/usr/bin/cat a.md") is True
+    assert is_auto_approved(r'C:\Windows\System32\whoami.exe') is True
+
+
+def test_relative_executables_stay_outside_whitelist():
+    """相对路径可能指向工作区里现造的文件:不能因为名字叫 ls 就放行"""
+    for cmd in ["./ls", "ls.exe", ".\\ls", "sub/ls"]:
+        assert is_auto_approved(cmd) is False, cmd
+
+
+def test_windows_readonly_aliases_approved():
+    """Windows 下 type / dir / findstr 是 cat / ls / grep 的等价物"""
+    for cmd in ["type notes.md", "dir", "findstr TODO a.py", "where python"]:
+        assert is_auto_approved(cmd) is True, cmd
+    for cmd in ["del a.txt", "copy a.txt b.txt", "move a.txt b.txt", "ren a.txt b.txt"]:
+        assert is_auto_approved(cmd) is False, cmd
